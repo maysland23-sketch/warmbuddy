@@ -1373,6 +1373,8 @@ function formatDateChinese(dateStr) { return AppCore.formatDateChinese(dateStr);
 function computeTimeAgo(isoString) { return AppCore.computeTimeAgo(isoString); }
 // Lightweight wrapper
 function escapeHtml(s) { return AppCore.escapeHtml(s); }
+// Memory panel text is inserted into HTML templates; normalize values before escaping.
+function escapeMemoryText(value) { return AppCore.escapeHtml(String(value == null ? '' : value)); }
 // Lightweight wrapper
 function weekLabel(d) { return AppCore.weekLabel(d); }
 // Lightweight wrapper
@@ -1440,9 +1442,9 @@ function onMemorySearch(query) {
   }
   resultsEl.style.display = 'block';
   resultsEl.innerHTML = results.map(r => {
-    const content = (r.content || r.event_summary || '').slice(0, 120);
-    const source = r._source || '';
-    const labels = r.affectLabel ? `<span class="affect-badge" style="font-size:9px;">${r.affectLabel}</span>` : '';
+    const content = escapeMemoryText(String(r.content || r.event_summary || '').slice(0, 120));
+    const source = escapeMemoryText(r._source || '');
+    const labels = r.affectLabel ? `<span class="affect-badge" style="font-size:9px;">${escapeMemoryText(r.affectLabel)}</span>` : '';
     return `<div class="memory-list-item" style="cursor:pointer;" onclick="highlightMemory('${r.id}')">
       <div style="flex:1;font-size:12px;">${content}</div>
       <div style="font-size:9px;color:var(--text-lighter);">${source}</div>
@@ -1617,29 +1619,29 @@ function renderMemoryPanelBody(){
           || (aem.affect_first && aem.affect_first.ai && aem.affect_first.ai.intensity) || 0;
         var uI = (aem.userStateAtTime && aem.userStateAtTime.intensity)
           || (aem.affect_first && aem.affect_first.user && aem.affect_first.user.intensity) || 0;
-        var summaryText = aem.summary || aem.event_summary || aem.eventSummary || '(no summary)';
-        const ts = toLocalDisplayTime(aem.timestamp);
+        var summaryText = escapeMemoryText(aem.summary || aem.event_summary || aem.eventSummary || '(no summary)');
+        const ts = escapeMemoryText(toLocalDisplayTime(aem.timestamp));
         const rawPreview = aem.rawDialogue && aem.rawDialogue.length > 0
-          ? aem.rawDialogue.map(d => '<span style="font-size:10px;color:var(--text-lighter);">' + (d.role==='user'?'用户':'AI') + ': ' + (d.text||'').slice(0,60) + '</span>').join('<br>')
+          ? aem.rawDialogue.map(d => '<span style="font-size:10px;color:var(--text-lighter);">' + (d.role==='user'?'用户':'AI') + ': ' + escapeMemoryText(String(d.text == null ? '' : d.text).slice(0,60)) + '</span>').join('<br>')
           : '';
         const ctxPreview = aem.context && aem.context.length > 0
-          ? '<div style="margin-top:4px;padding:4px 8px;background:var(--bg);border-radius:6px;line-height:1.4;">'+aem.context.map(d => '<span style="font-size:10px;color:var(--text-lighter);">' + (d.role==='user'?'用户':'AI') + ': ' + (d.content||'').slice(0,60) + '</span>').join('<br>')+'</div>'
+          ? '<div style="margin-top:4px;padding:4px 8px;background:var(--bg);border-radius:6px;line-height:1.4;">'+aem.context.map(d => '<span style="font-size:10px;color:var(--text-lighter);">' + (d.role==='user'?'用户':'AI') + ': ' + escapeMemoryText(String(d.content == null ? '' : d.content).slice(0,60)) + '</span>').join('<br>')+'</div>'
           : '';
         // Decay + sync info
         var decayPct = (aem.decayFactor !== undefined) ? Math.round((aem.decayFactor || 0) * 100) : 100;
         var decayInfo = '<span style="font-size:10px;color:var(--text-lighter);">decay: ' + decayPct + '%</span>';
-        var syncInfo = aem._syncedAt ? '<span style="font-size:10px;color:var(--text-lighter);">sync: ' + toLocalDisplayTime(aem._syncedAt) + '</span>' : '<span style="font-size:10px;color:var(--text-lighter);">sync: pending</span>';
+        var syncInfo = aem._syncedAt ? '<span style="font-size:10px;color:var(--text-lighter);">sync: ' + escapeMemoryText(toLocalDisplayTime(aem._syncedAt)) + '</span>' : '<span style="font-size:10px;color:var(--text-lighter);">sync: pending</span>';
         return `<div class="memory-list-item" style="flex-direction:column;align-items:stretch;gap:6px;">
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
-            <span class="affect-badge" style="background:linear-gradient(135deg,#C4877B,#D4A09A);color:#fff;">AI ${aiL} (${aiI})</span>
-            <span class="affect-badge" style="background:linear-gradient(135deg,#6B7C93,#8A9BB5);color:#fff;">用户 ${uL} (${uI})</span>
+            <span class="affect-badge" style="background:linear-gradient(135deg,#C4877B,#D4A09A);color:#fff;">AI ${escapeMemoryText(aiL)} (${escapeMemoryText(aiI)})</span>
+            <span class="affect-badge" style="background:linear-gradient(135deg,#6B7C93,#8A9BB5);color:#fff;">用户 ${escapeMemoryText(uL)} (${escapeMemoryText(uI)})</span>
           </div>
           <div class="memory-item-content" style="font-size:13px;">${summaryText}</div>
           ${memLabelChips(aem)}
           ${rawPreview ? `<div style="margin-top:4px;padding:4px 8px;background:var(--bg);border-radius:6px;line-height:1.4;">${rawPreview}</div>` : ''}
           ${ctxPreview}
-          ${aem.aiSelfEval && aem.aiSelfEval.internalNote ? `<div style="font-size:10px;color:var(--text-lighter);font-style:italic;margin-top:2px;">${(aem.aiSelfEval.internalNote||'').slice(0,80)}</div>` : ''}
-          <div class="memory-item-meta">${ts} · ${aem.triggerSource||'?'} · ${decayInfo} · ${syncInfo}</div>
+          ${aem.aiSelfEval && aem.aiSelfEval.internalNote ? `<div style="font-size:10px;color:var(--text-lighter);font-style:italic;margin-top:2px;">${escapeMemoryText(String(aem.aiSelfEval.internalNote||'').slice(0,80))}</div>` : ''}
+          <div class="memory-item-meta">${ts} · ${escapeMemoryText(aem.triggerSource||'?')} · ${decayInfo} · ${syncInfo}</div>
         </div>`;
       }).join('') +
       (aems.length > (coreTabPage+1)*CORE_PAGE_SIZE ? '<div style="text-align:center;padding:10px;"><button onclick="coreTabPage++;renderMemoryPanelBody();" style="padding:6px 20px;border-radius:12px;border:1px solid var(--border-light);background:var(--bg);font-size:11px;color:var(--text-light);cursor:pointer;">加载更多 (显示'+((coreTabPage+1)*CORE_PAGE_SIZE)+'/'+aems.length+')</button></div>' : '') +
@@ -1651,17 +1653,17 @@ function renderMemoryPanelBody(){
           '<div style="font-family:var(--font-en);font-size:10px;color:var(--text-lighter);letter-spacing:0.04em;margin-bottom:6px;">✦ USER STARRED MEMORIES (' + usms.length + ')</div>';
         usms.slice(0, (coreTabPage+1)*CORE_PAGE_SIZE).forEach(function(usm) {
           var usmPreview = usm.rawDialogue && usm.rawDialogue.length > 0
-            ? usm.rawDialogue.map(function(d) { return '<span style="font-size:10px;color:var(--text-lighter);">' + (d.role==='user'?'用户':'AI') + ': ' + (d.text||'').slice(0,60) + '</span>'; }).join('<br>')
+            ? usm.rawDialogue.map(function(d) { return '<span style="font-size:10px;color:var(--text-lighter);">' + (d.role==='user'?'用户':'AI') + ': ' + escapeMemoryText(String(d.text == null ? '' : d.text).slice(0,60)) + '</span>'; }).join('<br>')
             : '';
-          var usmTs = toLocalDisplayTime(usm.timestamp);
+          var usmTs = escapeMemoryText(toLocalDisplayTime(usm.timestamp));
           usmHtml += '<div class="memory-list-item" style="flex-direction:column;align-items:stretch;gap:6px;">' +
             '<div style="display:flex;gap:6px;">' +
               '<span class="affect-badge" style="background:linear-gradient(135deg,#F0D060,#F5E080);color:#4A4543;">★ 星标</span>' +
             '</div>' +
-            '<div class="memory-item-content" style="font-size:13px;">' + (usm.summary || '(no summary)') + '</div>' +
+            '<div class="memory-item-content" style="font-size:13px;">' + escapeMemoryText(usm.summary || '(no summary)') + '</div>' +
             memLabelChips(usm) +
             (usmPreview ? '<div style="margin-top:4px;padding:4px 8px;background:var(--bg);border-radius:6px;line-height:1.4;">' + usmPreview + '</div>' : '') +
-            '<div class="memory-item-meta">' + usmTs + ' · user_starred' + (usm.decayFactor!==undefined?' · decay: '+Math.round((usm.decayFactor||0)*100)+'%':'') + (usm.semanticKey?' · '+usm.semanticKey:'') + ' · ' + (usm._syncedAt ? 'sync: '+toLocalDisplayTime(usm._syncedAt) : 'sync: pending') + '</div>' +
+            '<div class="memory-item-meta">' + usmTs + ' · user_starred' + (usm.decayFactor!==undefined?' · decay: '+Math.round((usm.decayFactor||0)*100)+'%':'') + (usm.semanticKey?' · '+escapeMemoryText(usm.semanticKey):'') + ' · ' + (usm._syncedAt ? 'sync: '+escapeMemoryText(toLocalDisplayTime(usm._syncedAt)) : 'sync: pending') + '</div>' +
           '</div>';
         });
         usmHtml += '</div>';
@@ -1712,17 +1714,18 @@ function renderMemoryPanelBody(){
         var isStarred=m.starred||m._layer==='usm';
         var summary=m.content||'';
         var isLong=summary.length>30;
-        var summaryDisplay=isLong?summary.slice(0,30)+'...':summary;
+        var summaryDisplay=escapeMemoryText(isLong?summary.slice(0,30)+'...':summary);
         // Format timestamp to local time
         var localTime='';
         if(m.timestamp){
           try { var d=new Date(m.timestamp); localTime=d.toLocaleString(); } catch(e){ localTime=m.timestamp.slice(0,19).replace('T',' '); }
+          localTime=escapeMemoryText(localTime);
         }
         var decayPct=(m.decayFactor!==undefined)?Math.round((m.decayFactor||0)*100):100;
         // Raw dialogue — same style as core tab USM/AEM
         var rawHtml='';
         if(m.rawDialogue&&m.rawDialogue.length>0){
-          rawHtml='<div style="margin-top:4px;padding:4px 8px;background:var(--bg);border-radius:6px;line-height:1.4;">'+m.rawDialogue.map(function(d){ return '<span style="font-size:10px;color:var(--text-lighter);">'+(d.role==='user'?'用户':'AI')+': '+(d.text||'').slice(0,60)+'</span>'; }).join('<br>')+'</div>';
+          rawHtml='<div style="margin-top:4px;padding:4px 8px;background:var(--bg);border-radius:6px;line-height:1.4;">'+m.rawDialogue.map(function(d){ return '<span style="font-size:10px;color:var(--text-lighter);">'+(d.role==='user'?'用户':'AI')+': '+escapeMemoryText(String(d.text == null ? '' : d.text).slice(0,60))+'</span>'; }).join('<br>')+'</div>';
         }
         // USM star is read-only (permanently starred); only LTM star is clickable to upgrade
         var starClick = m._layer==='usm' ? '' : ' onclick="event.stopPropagation();toggleMemoryStar(\''+proj.id+'\',\''+m.id+'\',\''+m._layer+'\')"';
@@ -1732,7 +1735,7 @@ function renderMemoryPanelBody(){
             '<span class="memory-star '+(isStarred?'starred':'')+'" style="flex-shrink:0;'+starCursor+'"'+starClick+'>★</span>'+
             '<div style="flex:1;min-width:0;">'+
               '<div class="memory-item-content" style="cursor:'+(isLong?'pointer':'default')+';" onclick="'+(isLong?'var t=this;var full=t.dataset.summary||\'\';if(t.textContent.indexOf(\'...\')>0){if(full){t.textContent=full}else{t.dataset.summary=t.textContent;t.textContent=full}':'')+'">'+summaryDisplay+'</div>'+
-              '<div class="memory-item-meta" style="font-size:10px;color:var(--text-lighter);">'+localTime+(m.semanticKey?' · '+m.semanticKey:'')+' · decay: '+decayPct+'% · '+(m._syncedAt?'sync: '+toLocalDisplayTime(m._syncedAt):'sync: pending')+'</div>'+
+              '<div class="memory-item-meta" style="font-size:10px;color:var(--text-lighter);">'+localTime+(m.semanticKey?' · '+escapeMemoryText(m.semanticKey):'')+' · decay: '+decayPct+'% · '+(m._syncedAt?'sync: '+escapeMemoryText(toLocalDisplayTime(m._syncedAt)):'sync: pending')+'</div>'+
               memLabelChips(m)+
               rawHtml+
             '</div>'+
