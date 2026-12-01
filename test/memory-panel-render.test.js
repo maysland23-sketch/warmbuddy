@@ -7,7 +7,7 @@ const test = require('node:test');
 const indexSource = fs.readFileSync(
   path.join(__dirname, '..', 'public', 'index.html'),
   'utf8'
-);
+).replace(/\r\n/g, '\n');
 const appCoreSource = fs.readFileSync(
   path.join(__dirname, '..', 'public', 'js', 'app-core.js'),
   'utf8'

@@ -55,6 +55,45 @@ var ChatModule = (function() {
   function getProjectById(pid) { return AppCore.getProjectById(pid); }
   function getActiveApiConfig() { return AppCore.getActiveApiConfig(); }
   function getActiveChatObj() { return AppCore.getActiveChatObj(); }
+  function snapshotApiConfig(config) {
+    if (!config || typeof config !== 'object') return null;
+    return {
+      apiKey: typeof config.apiKey === 'string' ? config.apiKey : '',
+      endpoint: typeof config.endpoint === 'string' ? config.endpoint : '',
+      model: typeof config.model === 'string' ? config.model : '',
+      enabled: config.enabled !== false
+    };
+  }
+
+  function isOwnerCurrent(owner) {
+    var store = AppCore.getStore();
+    return !!owner && store.activeProject === owner.projectId && store.activeChat === owner.chatId;
+  }
+
+  function renderOwnerChat(owner) {
+    if (isOwnerCurrent(owner)) renderChatMessages();
+  }
+
+  function resolveChatOwner(owner) {
+    if (!owner || typeof owner.projectId !== 'string' || !owner.projectId ||
+        typeof owner.chatId !== 'string' || !owner.chatId) {
+      console.warn('[ChatModule] owner is incomplete; skipping background write');
+      return null;
+    }
+    var project = getProjectById(owner.projectId);
+    var chat = getChatForContext(owner.projectId, owner.chatId);
+    if (!project || !chat) {
+      console.warn('[ChatModule] owner is unavailable; skipping background write');
+      return null;
+    }
+    return {
+      projectId: owner.projectId,
+      chatId: owner.chatId,
+      project: project,
+      chat: chat,
+      apiConfig: snapshotApiConfig(owner.apiConfig || project.apiConfig)
+    };
+  }
   function isAgentGatewayProject(project) {
     return !!project && project.id === 'claude-code-test';
   }
@@ -392,9 +431,9 @@ var ChatModule = (function() {
     return 'none';
   }
 
-  function buildRetrievalBlock(userQuery) {
-    if (!userQuery) return null;
-    var results = (AppCore.getModule('memory')||{}).unifiedSearch(userQuery);
+  function buildRetrievalBlock(userQuery, projectId) {
+    if (!userQuery || !projectId) return null;
+    var results = (AppCore.getModule('memory')||{}).unifiedSearch(userQuery, projectId);
     if (results.length === 0) return null;
     var items = results.slice(0, 3).map(function(r) {
       var content = (r.content || r.event_summary || '').slice(0, 150);
@@ -429,16 +468,16 @@ var ChatModule = (function() {
     return labels;
   }
 
-  function buildEmotionalRecallBlock(userText) {
-    if (!userText) return null;
+  function buildEmotionalRecallBlock(userText, projectId) {
+    if (!userText || !projectId) return null;
     var labels = mapUserTextToAffectLabels(userText);
-    var store = AppCore.getStore();
-    var reflections = store.memorySystem && store.memorySystem.reflections || [];
+    var memoryModule = AppCore.getModule('memory') || {};
+    var reflections = memoryModule.getReflections ? memoryModule.getReflections(projectId) : [];
     if (reflections.length > 0 && reflections[0].user_affect_label && labels.indexOf(reflections[0].user_affect_label) < 0) {
       labels.push(reflections[0].user_affect_label);
     }
     if (labels.length === 0) return null;
-    var results = (AppCore.getModule('memory')||{}).searchByAffect(labels);
+    var results = memoryModule.searchByAffect ? memoryModule.searchByAffect(labels, projectId) : [];
     if (!results || results.length === 0) return null;
     var items = results.slice(0, 3).map(function(r) {
       return '- ' + (r.summary || r.content || '').slice(0, 120);
@@ -446,34 +485,43 @@ var ChatModule = (function() {
     return '【情绪记忆召回】\n' + items.join('\n');
   }
 
-  function queueEvictedMessageWrite(msg) {
-    var store = AppCore.getStore();
-    if (!msg || !msg.text) return;
-    var ms = store.memorySystem;
+  function queueEvictedMessageWrite(msg, owner) {
+    if (!msg || !msg.text) return false;
+    var resolvedOwner = resolveChatOwner(owner);
+    if (!resolvedOwner) return false;
+    var memoryModule = AppCore.getModule('memory') || MemoryModule;
+    if (!memoryModule || !memoryModule.addEvictedMessage) {
+      console.warn('[ChatModule] memory owner API unavailable; skipping evicted message');
+      return false;
+    }
     var content = (msg.role === 'user' ? '用户: ' : 'AI: ') + (msg.text || '').slice(0, 100);
-    ms._evictedMessages = ms._evictedMessages || [];
-    ms._evictedMessages.push({
+    memoryModule.addEvictedMessage(resolvedOwner.projectId, {
       timestamp: new Date().toISOString(),
       role: msg.role,
       content: content,
-      sourceChatId: store.activeChat,
-      sourceProjectId: store.activeProject
+      sourceChatId: resolvedOwner.chatId,
+      sourceProjectId: resolvedOwner.projectId
     });
-    if (ms._evictedMessages.length > 50) ms._evictedMessages.shift();
+    if (memoryModule.save) memoryModule.save(resolvedOwner.projectId);
+    return true;
   }
 
-  function triggerWindowHandoff(chat, candidateMsgs) {
+  function triggerWindowHandoff(chat, candidateMsgs, owner) {
     var store = AppCore.getStore();
-    if (!chat || chat._handoffSuggested) return;
+    var resolvedOwner = resolveChatOwner(owner);
+    if (!resolvedOwner || resolvedOwner.chat !== chat || chat._handoffSuggested) return false;
     chat._handoffSuggested = true;
-    flushMemoryFile(store.activeProject, chat.id, 'context_handoff');
+    flushMemoryFile(resolvedOwner.projectId, resolvedOwner.chatId, 'context_handoff');
     store._pendingHandoff = {
+      projectId: resolvedOwner.projectId,
+      chatId: resolvedOwner.chatId,
       fromWindowId: chat.id,
-      package: { window_id: chat.id, project_id: store.activeProject, last_updated: new Date().toISOString() },
+      package: { window_id: chat.id, project_id: resolvedOwner.projectId, last_updated: new Date().toISOString() },
       recentMessages: candidateMsgs.slice(-10)
     };
     console.log('[handoff] Window handoff suggested — starred+core > 8k tokens');
     UIModule.toast('💡 建议开启新窗口继续对话（记忆已保留）');
+    return true;
   }
 
   // ── System prompt helpers ──
@@ -637,7 +685,7 @@ var ChatModule = (function() {
     var snap = dynamicOptions.snapshot || (chat ? chat._dynCtxSnapshot : {});
     var forceSnapshot = dynamicOptions.forceSnapshot === true;
 
-    var ais = chat && chat.aiSettings ? chat.aiSettings : getActiveChatAiSettings();
+    var ais = chat && chat.aiSettings ? chat.aiSettings : (explicitContext ? {} : getActiveChatAiSettings());
 
     // ── 核心身份（每次必注入）：用户偏好 + 核心概述 ──
     if (proj && proj.preference && proj.preference.trim()) {
@@ -701,7 +749,9 @@ var ChatModule = (function() {
 
     // ── 记忆性（每 3 轮）：AEM 3 条 + USM 3 条 ──
     if (isEvery3) {
-      var cml = proj && proj.id ? MemoryModule.getCML(proj.id) : null;
+      var cml = proj && proj.id
+        ? (MemoryModule.getOwnedCML ? MemoryModule.getOwnedCML(proj.id) : MemoryModule.getCML(proj.id))
+        : null;
       var recentAEMs = (cml && cml.aiEmotionalMemories || []).slice(0, 3);
       if (recentAEMs.length > 0) {
         var aemText = recentAEMs.map(function(a) { return (a.summary || '').slice(0, 60); }).join(' | ');
@@ -712,7 +762,9 @@ var ChatModule = (function() {
         var usmText = recentUSMs.map(function(u) { return (u.summary || '').slice(0, 60); }).join(' | ');
         if (usmText) parts.push('【最近星标记忆】' + usmText);
       }
-      var recentLTMs = (proj && proj.memories || []).filter(function(m) { return m.type === 'long_term'; }).slice(0, 3);
+      var recentLTMs = (proj && proj.memories || []).filter(function(m) {
+        return m.type === 'long_term' && (!m.sourceProjectId || m.sourceProjectId === proj.id);
+      }).slice(0, 3);
       if (recentLTMs.length > 0) {
         var ltmText = recentLTMs.map(function(m) { return ((m.summary || m.content || '')).slice(0, 60); }).join(' | ');
         if (ltmText) parts.push('【最近长期记忆】' + ltmText);
@@ -770,13 +822,13 @@ var ChatModule = (function() {
     return result;
   }
 
-  function buildRecentMsgIdBlock(chat) {
+  function buildRecentMsgIdBlock(chat, project) {
     if (!chat || !chat.messages) return '';
     var recent = chat.messages.slice(-20);
     var lines = recent
       .filter(function(m) { return m.id && m.role !== 'system'; })
       .map(function(m) {
-        var roleLabel = m.role === 'user' ? AppCore.USER_NAME : getAIName();
+        var roleLabel = m.role === 'user' ? AppCore.USER_NAME : (project ? (project.aiName || 'warmbuddy') : getAIName());
         var preview = (m.text || '').slice(0, 40).replace(/\n/g, ' ');
         return '[' + m.id + '] ' + roleLabel + ': ' + preview;
       });
@@ -792,6 +844,18 @@ var ChatModule = (function() {
     var project = getProjectById(projectId);
     if (!project || !Array.isArray(project.chats)) return null;
     return project.chats.find(function(chat) { return chat.id === chatId; }) || null;
+  }
+
+  function saveCoreOverviewForOwner(text, owner) {
+    var resolvedOwner = resolveChatOwner(owner);
+    if (!resolvedOwner) return false;
+    var memoryModule = AppCore.getModule('memory') || MemoryModule;
+    if (!memoryModule || !memoryModule.setCoreOverviewLocal) {
+      console.warn('[ChatModule] Coreview owner API unavailable; skipping write');
+      return false;
+    }
+    memoryModule.setCoreOverviewLocal(text, resolvedOwner.project.aiName || 'warmbuddy', resolvedOwner.projectId);
+    return true;
   }
 
   function formatCodexHistoryMessage(message, chat) {
@@ -1391,6 +1455,15 @@ var ChatModule = (function() {
     var chat = getActiveChatObj();
     var proj = getActiveProject();
     if (!chat || !proj) return;
+    var owner = resolveChatOwner({
+      projectId: proj.id,
+      chatId: chat.id,
+      apiConfig: snapshotApiConfig(proj.apiConfig)
+    });
+    if (!owner || !owner.apiConfig) {
+      console.warn('[ChatModule] USM owner configuration is missing; skipping background write');
+      return;
+    }
 
     var msgs = selectedMsgIds.map(function(id) { return chat.messages.find(function(m) { return m.id === id; }); }).filter(Boolean);
     if (msgs.length === 0) return;
@@ -1411,9 +1484,9 @@ var ChatModule = (function() {
     var usm = {
       id: usmId,
       timestamp: new Date().toISOString(),
-      sourceChatId: store.activeChat,
-      sourceWindowId: store.activeChat,
-      sourceProjectId: store.activeProject,
+      sourceChatId: owner.chatId,
+      sourceWindowId: owner.chatId,
+      sourceProjectId: owner.projectId,
       rawDialogue: rawDialogue,
       summary: '',
       starred: true,
@@ -1421,12 +1494,16 @@ var ChatModule = (function() {
       starredMsgIds: selectedMsgIds,
       userNote: ''
     };
-    MemoryModule.addUSM(store.activeProject, usm);
-    checkDeriveInsightsTrigger('usm');
+    MemoryModule.addUSM(owner.projectId, usm);
+    checkDeriveInsightsTrigger('usm', owner.projectId);
     AppCore.saveStore();
 
     // Fire standalone LLM call with identity context (Core overview + recent rounds + recent USMs/AEMs)
-    MemoryModule.generateUSM(usmId, rawDialogue).catch(function(e) {
+    MemoryModule.generateUSM(usmId, rawDialogue, {
+      projectId: owner.projectId,
+      chatId: owner.chatId,
+      apiConfig: owner.apiConfig
+    }).catch(function(e) {
       console.log('[USM] Background generation failed:', e.message);
     });
   }
@@ -1519,23 +1596,29 @@ var ChatModule = (function() {
     return todos;
   }
 
-  function processReflection(reflection, userMsg, aiResponse, chat) {
-    if (!reflection) return;
-    var store = AppCore.getStore();
-    var ms = store.memorySystem;
-    ms.reflections.unshift({
+  function processReflection(reflection, userMsg, aiResponse, chat, owner) {
+    if (!reflection) return false;
+    var resolvedOwner = resolveChatOwner(owner);
+    if (!resolvedOwner) return false;
+    var memoryModule = AppCore.getModule('memory') || MemoryModule;
+    var reflectionEntry = {
       timestamp: new Date().toISOString(),
       ai_affect_label: reflection.ai_affect_label,
       ai_affect_intensity: reflection.ai_affect_intensity,
       user_affect_label: reflection.user_affect_label,
       user_affect_intensity: reflection.user_affect_intensity,
       signal_source: reflection.signal_source,
-      sourceChatId: store.activeChat
-    });
-    if (ms.reflections.length > ms.reflectionMax) {
-      ms.reflections.length = ms.reflectionMax;
+      sourceProjectId: resolvedOwner.projectId,
+      sourceChatId: resolvedOwner.chatId
+    };
+    if (!memoryModule || !memoryModule.addReflection || !memoryModule.updateAffectGraphEdge) {
+      console.warn('[ChatModule] memory owner APIs unavailable; skipping reflection');
+      return false;
     }
-    updateAffectGraph(reflection.ai_affect_label, reflection.user_affect_label);
+    memoryModule.addReflection(resolvedOwner.projectId, reflectionEntry);
+    if (reflection.ai_affect_label && reflection.user_affect_label) {
+      memoryModule.updateAffectGraphEdge(resolvedOwner.projectId, [reflection.ai_affect_label, reflection.user_affect_label].sort().join('::'));
+    }
     var aiIntensity = reflection.ai_affect_intensity || 0;
     var userIntensity = reflection.user_affect_intensity || 0;
     if (aiIntensity >= 7 || userIntensity >= 7) {
@@ -1543,8 +1626,12 @@ var ChatModule = (function() {
       console.log('[AEM-debug] intensity high (ai=' + aiIntensity + ', user=' + userIntensity + '), MEMORY marker found:', !!memMarker, memMarker ? memMarker.summary?.slice(0,40) : 'NONE');
       if (memMarker && memMarker.summary) {
         if (typeof createAEMFromMarkers === 'function') {
-          createAEMFromMarkers(reflection, userMsg, aiResponse, chat, memMarker);
-          console.log('[AEM-debug] AEM created via createAEMFromMarkers, total AEMs:', (MemoryModule.getCML(AppCore.getStore().activeProject)?.aiEmotionalMemories||[]).length);
+          createAEMFromMarkers(reflection, userMsg, aiResponse, resolvedOwner.chat, memMarker, {
+            projectId: resolvedOwner.projectId,
+            chatId: resolvedOwner.chatId,
+            apiConfig: resolvedOwner.apiConfig
+          });
+          console.log('[AEM-debug] AEM created via createAEMFromMarkers, total AEMs:', (memoryModule.getCML(resolvedOwner.projectId)?.aiEmotionalMemories||[]).length);
         } else {
           console.log('[AEM-debug] createAEMFromMarkers not available');
         }
@@ -1552,10 +1639,14 @@ var ChatModule = (function() {
         console.log('[AEM-debug] No MEMORY marker in response (intensity was high but LLM did not include marker)');
       }
     }
-    if (chat) {
-      chat._messageCount = (chat._messageCount || 0) + 1;
+    if (resolvedOwner.chat) {
+      resolvedOwner.chat._messageCount = (resolvedOwner.chat._messageCount || 0) + 1;
     }
-    if (typeof updateDesireDrives === 'function') updateDesireDrives(reflection);
+    var store = AppCore.getStore();
+    if (store.activeProject === resolvedOwner.projectId && store.activeChat === resolvedOwner.chatId && typeof updateDesireDrives === 'function') {
+      updateDesireDrives(reflection);
+    }
+    return true;
   }
 
   // Codex completion actions are deliberately separate from the legacy Claude
@@ -2333,24 +2424,24 @@ var ChatModule = (function() {
     return sentences;
   }
 
-  async function displaySentences(sentences, chat, createdAt, replyTo, pendingToolCalls) {
+  async function displaySentences(sentences, chat, createdAt, replyTo, pendingToolCalls, owner) {
     var typingArea = AppCore.$('chatTypingArea');
     var messagesEl = AppCore.$('chatMessages');
 
     for (var i = 0; i < sentences.length; i++) {
       if (i > 0) {
-        typingArea.innerHTML = '<div class="typing-indicator">对方正在输入中<span class="streaming-cursor">|</span></div>';
+        if (typingArea && isOwnerCurrent(owner)) typingArea.innerHTML = '<div class="typing-indicator">对方正在输入中<span class="streaming-cursor">|</span></div>';
         await new Promise(function(r) { return setTimeout(r, 400 + Math.random() * 500); });
       }
-      typingArea.innerHTML = '';
+      if (typingArea && isOwnerCurrent(owner)) typingArea.innerHTML = '';
 
       var msg = createChatMessage({ role: 'ai', text: sentences[i], id: AppCore.generateMsgId() }, createdAt);
       if (i === 0 && replyTo) msg.replyTo = replyTo;
       if (i === 0 && pendingToolCalls) msg._toolCalls = pendingToolCalls;
       chat.messages.push(msg);
-      renderChatMessages();
+      renderOwnerChat(owner);
 
-      if (messagesEl) messagesEl.scrollTop = messagesEl.scrollHeight;
+      if (messagesEl && isOwnerCurrent(owner)) messagesEl.scrollTop = messagesEl.scrollHeight;
 
       if (i < sentences.length - 1) {
         await new Promise(function(r) { return setTimeout(r, 150); });
@@ -2377,7 +2468,7 @@ var ChatModule = (function() {
     return bubbles;
   }
 
-  async function displayAIBubbles(bubbles, chat, createdAt) {
+  async function displayAIBubbles(bubbles, chat, createdAt, owner) {
     var typingArea = AppCore.$('chatTypingArea');
     var messagesEl = AppCore.$('chatMessages');
 
@@ -2385,18 +2476,18 @@ var ChatModule = (function() {
     for (var i = 0; i < bubbles.length; i++) {
       var bubble = bubbles[i];
       if (i > 0) {
-        typingArea.innerHTML = '<div class="typing-indicator">对方正在输入中<span class="streaming-cursor">|</span></div>';
+        if (typingArea && isOwnerCurrent(owner)) typingArea.innerHTML = '<div class="typing-indicator">对方正在输入中<span class="streaming-cursor">|</span></div>';
         await new Promise(function(r) { return setTimeout(r, 400 + Math.random() * 500); });
       }
-      typingArea.innerHTML = '';
+      if (typingArea && isOwnerCurrent(owner)) typingArea.innerHTML = '';
 
       var msg = createChatMessage({ role: 'ai', text: bubble.text, id: AppCore.generateMsgId() }, createdAt);
       if (bubble.replyTo) msg.replyTo = bubble.replyTo;
       chat.messages.push(msg);
       sentMessageIds.push(msg.id);
-      renderChatMessages();
+      renderOwnerChat(owner);
 
-      if (messagesEl) messagesEl.scrollTop = messagesEl.scrollHeight;
+      if (messagesEl && isOwnerCurrent(owner)) messagesEl.scrollTop = messagesEl.scrollHeight;
 
       if (i < bubbles.length - 1) {
         await new Promise(function(r) { return setTimeout(r, 150); });
@@ -2409,7 +2500,21 @@ var ChatModule = (function() {
   // ═══════════════════════════════════════════
   async function triggerAIResponse(chat, userText, diaryIntent, options) {
     options = options || {};
-    var routeProjectId = options.projectId || AppCore.getStore().activeProject;
+    var store = AppCore.getStore();
+    var routeProjectId = options.projectId || '';
+    if (!routeProjectId && chat && chat.id) {
+      for (var projectIndex = 0; projectIndex < (store.projects || []).length; projectIndex++) {
+        var candidateProject = store.projects[projectIndex];
+        if ((candidateProject.chats || []).some(function(candidateChat) { return candidateChat === chat; })) {
+          routeProjectId = candidateProject.id;
+          break;
+        }
+      }
+    }
+    if (!routeProjectId) {
+      console.warn('[ChatModule] response owner is missing; skipping response');
+      return;
+    }
     var routeProject = getProjectById(routeProjectId);
     if (isCodexProject(routeProject)) {
       var codex = (typeof CodexModule !== 'undefined' ? CodexModule : AppCore.getModule('codex'));
@@ -2423,9 +2528,21 @@ var ChatModule = (function() {
         replyTo: options.replyTo
       });
     }
-    var store = AppCore.getStore();
+    var routeChatId = options.chatId || (chat && chat.id);
+    var owner = resolveChatOwner({
+      projectId: routeProjectId,
+      chatId: routeChatId,
+      apiConfig: routeProject && routeProject.apiConfig ? routeProject.apiConfig : null
+    });
+    if (!owner || !owner.apiConfig) {
+      console.warn('[ChatModule] response owner configuration is missing; skipping response');
+      return;
+    }
+    routeProject = owner.project;
+    chat = owner.chat;
+    var routeChatSettings = Object.assign({}, chat.aiSettings || {});
     var typingArea = AppCore.$('chatTypingArea');
-    var cfg = getActiveApiConfig();
+    var cfg = owner.apiConfig;
     var pendingToolCalls = null;
     var interactionId = 'int_' + AppCore.gid('');
     var tokenUsageEvents = [];
@@ -2440,7 +2557,7 @@ var ChatModule = (function() {
     }
 
     if (detectRecallIntent(userText)) {
-      var retrievalBlock = buildRetrievalBlock(userText);
+      var retrievalBlock = buildRetrievalBlock(userText, owner.projectId);
       if (retrievalBlock) chat._pendingRetrievalBlock = retrievalBlock;
     }
 
@@ -2450,9 +2567,9 @@ var ChatModule = (function() {
       _dynCtxCache.fp = '';
     }
 
-    var dynamicBlock = buildDynamicContextBlock();
+    var dynamicBlock = buildDynamicContextBlock(routeProject, chat);
 
-    var emotionalBlock = buildEmotionalRecallBlock(userText);
+    var emotionalBlock = buildEmotionalRecallBlock(userText, owner.projectId);
     if (emotionalBlock) dynamicBlock += '\n' + emotionalBlock;
 
     if (diaryIntent === 'diary_write') {
@@ -2485,7 +2602,7 @@ var ChatModule = (function() {
     var sharedDiaryBlock = pendingSharedDiaryContext(chat);
     if (sharedDiaryBlock) apiMessages.push({ role: 'system', content: sharedDiaryBlock });
 
-    var recentMsgIds = buildRecentMsgIdBlock(chat);
+    var recentMsgIds = buildRecentMsgIdBlock(chat, routeProject);
     apiMessages.push({ role: 'system', content: '【可引用消息ID】\n' + recentMsgIds });
 
     if (l2Rounds.length > 0 && chat._roundSummaries && chat._roundSummaries.length > 0) {
@@ -2507,7 +2624,7 @@ var ChatModule = (function() {
       if (hasRecentUSM) break;
     }
     if (hasRecentUSM) {
-      var cmlUSM = MemoryModule.getCML(store.activeProject);
+      var cmlUSM = MemoryModule.getOwnedCML ? MemoryModule.getOwnedCML(owner.projectId) : MemoryModule.getCML(owner.projectId);
       var recentUSMs = (cmlUSM && cmlUSM.userStarredMemories || []).filter(function(u) { return u.summary; }).slice(0, 2);
       if (recentUSMs.length > 0) {
         apiMessages.push({ role: 'system', content: '【最近星标记忆】' + recentUSMs.map(function(u) { return u.summary; }).join('；') });
@@ -2555,7 +2672,7 @@ var ChatModule = (function() {
         return r.msgs.filter(function(m) { return m.role !== 'system'; }).map(function(m) {
           return { msg: m, tokens: estimateTokens(m.text || '') };
         });
-      }));
+      }), owner);
     }
 
     var fullResponse = '';
@@ -2563,7 +2680,7 @@ var ChatModule = (function() {
     var bubbleAt = new Date();
 
     try {
-      var agentGatewayProject = isAgentGatewayProject(getActiveProject());
+      var agentGatewayProject = isAgentGatewayProject(routeProject);
       var requestUrl = AppCore.BACKEND_URL + (agentGatewayProject ? '/api/agent/stream' : '/api/chat/stream');
       var requestBody = agentGatewayProject
         ? {
@@ -2576,7 +2693,7 @@ var ChatModule = (function() {
           apiKey: cfg.apiKey,
           endpoint: cfg.endpoint,
           model: cfg.model,
-          projectId: store.activeProject,
+          projectId: owner.projectId,
           windowId: chat.id,
           interactionId: interactionId,
           tokenContext: { actionType: (chat.enabledTools && chat.enabledTools.length > 0) ? 'mcp' : 'chat', interactionId: interactionId },
@@ -2591,9 +2708,9 @@ var ChatModule = (function() {
       });
 
       if (!response.ok) {
-        typingArea.innerHTML = '';
+        if (typingArea && isOwnerCurrent(owner)) typingArea.innerHTML = '';
         chat.messages.push(createChatMessage({ role: 'ai', text: '连接API失败，请检查配置。', id: AppCore.generateMsgId() }, bubbleAt));
-        renderChatMessages();
+        renderOwnerChat(owner);
         return;
       }
 
@@ -2623,7 +2740,7 @@ var ChatModule = (function() {
             if (parsed.usageEvent) { tokenUsageEvents.push(parsed.usageEvent); }
             if (parsed.text) {
               fullResponse += parsed.text;
-              if (typingArea && typingArea.innerHTML) {
+              if (typingArea && isOwnerCurrent(owner) && typingArea.innerHTML) {
                 if (ArtifactsModule.isGeneratingArtifact(fullResponse)) {
                   typingArea.innerHTML = '<div class="typing-indicator">musing<span class="streaming-cursor">……</span></div>';
                 } else {
@@ -2647,11 +2764,11 @@ var ChatModule = (function() {
 
     // ── Web Search: two-pass mechanism ──
     var searchMarker = fullResponse.match(/\[\[SEARCH:(.+?)\]\]/);
-    if (searchMarker && getActiveChatAiSettings().webSearch) {
+    if (searchMarker && routeChatSettings.webSearch) {
       var searchQuery = searchMarker[1].trim();
       if (searchQuery) {
         fullResponse = fullResponse.replace(/\[\[SEARCH:.+?\]\]/, '').trim();
-        typingArea.innerHTML = '<div class="typing-indicator">正在搜索: ' + AppCore.escapeHtml(searchQuery) + '...</div>';
+        if (typingArea && isOwnerCurrent(owner)) typingArea.innerHTML = '<div class="typing-indicator">正在搜索: ' + AppCore.escapeHtml(searchQuery) + '...</div>';
 
         try {
           var searchResp = await fetch(AppCore.BACKEND_URL + '/api/search', {
@@ -2669,7 +2786,7 @@ var ChatModule = (function() {
             id: AppCore.generateMsgId()
           }, new Date()));
 
-          var newDynamicBlock = buildDynamicContextBlock();
+          var newDynamicBlock = buildDynamicContextBlock(routeProject, chat);
           var apiMessages2 = [
             { role: 'system', content: SYSTEM_PROMPT_STATIC },
             { role: 'system', content: newDynamicBlock }
@@ -2693,7 +2810,7 @@ var ChatModule = (function() {
               apiKey: cfg.apiKey,
               endpoint: cfg.endpoint,
               model: cfg.model,
-              projectId: store.activeProject,
+              projectId: owner.projectId,
               windowId: chat.id,
               interactionId: interactionId,
               tokenContext: { actionType: 'web_search', stage: 'followup', interactionId: interactionId },
@@ -2725,7 +2842,7 @@ var ChatModule = (function() {
                   if (parsed2.usageEvent) { tokenUsageEvents.push(parsed2.usageEvent); }
                   if (parsed2.text) {
                     fullResponse += parsed2.text;
-                    if (typingArea && typingArea.innerHTML) {
+                    if (typingArea && isOwnerCurrent(owner) && typingArea.innerHTML) {
                       if (ArtifactsModule.isGeneratingArtifact(fullResponse)) {
                         typingArea.innerHTML = '<div class="typing-indicator">musing<span class="streaming-cursor">……</span></div>';
                       } else {
@@ -2749,15 +2866,15 @@ var ChatModule = (function() {
       }
     }
 
-    typingArea.innerHTML = '';
+    if (typingArea && isOwnerCurrent(owner)) typingArea.innerHTML = '';
 
     var reflectResult = extractReflection(fullResponse);
     if (reflectResult.reflection) {
-      processReflection(reflectResult.reflection, userText, reflectResult.cleanText, chat);
+      processReflection(reflectResult.reflection, userText, reflectResult.cleanText, chat, owner);
     }
     var displayResponse = reflectResult.cleanText || fullResponse;
     var diaryWritten = false;
-    var proj = getActiveProject();
+    var proj = routeProject;
     var winName = (proj && chat) ? proj.name + ' / ' + chat.name : '';
 
     function extractMarker(text, action) {
@@ -2779,12 +2896,12 @@ var ChatModule = (function() {
           id: 'd' + AppCore.gid(''), date: AppCore.fmtDate().iso,
           time: String(now4.getHours()).padStart(2, '0') + ':' + String(now4.getMinutes()).padStart(2, '0'),
           title: diaryTitle1 || diaryContent1.slice(0, 15), content: diaryContent1, mood: diaryMood1 || 'calm', author: 'ai', replies: [],
-          sourceChatId: store.activeChat, sourceProjectId: store.activeProject, sourceWindow: winName,
-          visibilityMode: 'selected', visibleChatIds: [store.activeChat], createdAt: now4.toISOString()
+          sourceChatId: owner.chatId, sourceProjectId: owner.projectId, sourceWindow: winName,
+          visibilityMode: 'selected', visibleChatIds: [owner.chatId], createdAt: now4.toISOString()
         };
         store.diaries.unshift(diaryEntry);
         var diaryModule = AppCore.getModule('diary');
-        if (diaryModule && diaryModule.addDelivery) diaryModule.addDelivery(diaryEntry.id, store.activeProject, store.activeChat, 'visibility');
+        if (diaryModule && diaryModule.addDelivery) diaryModule.addDelivery(diaryEntry.id, owner.projectId, owner.chatId, 'visibility');
         if (diaryModule && diaryModule.syncEntry) diaryModule.syncEntry(diaryEntry);
         diaryWritten = true;
       }
@@ -2804,7 +2921,7 @@ var ChatModule = (function() {
             id: 'r' + AppCore.gid(''), content: replyContent, author: 'ai',
             date: AppCore.fmtDate().iso,
             time: String(now5.getHours()).padStart(2, '0') + ':' + String(now5.getMinutes()).padStart(2, '0'),
-            sourceChatId: store.activeChat, sourceWindow: winName
+            sourceChatId: owner.chatId, sourceProjectId: owner.projectId, sourceWindow: winName
           });
           diaryWritten = true;
         }
@@ -2832,13 +2949,7 @@ var ChatModule = (function() {
     if (coreOverviewMatch) {
       var overviewContent = coreOverviewMatch[1].trim().slice(0, 500);
       displayResponse = displayResponse.replace(coreOverviewMatch[0], '').trim();
-      var proj = getActiveProject();
-      var aiName = (proj && proj.aiName) ? proj.aiName : 'warmbuddy';
-      // Save locally first (so UI shows it immediately, survives refresh even if Supabase is down)
-      var mm = AppCore.getModule('memory');
-      if (mm && mm.setCoreOverviewLocal) {
-        mm.setCoreOverviewLocal(overviewContent, aiName);
-      }
+      saveCoreOverviewForOwner(overviewContent, owner);
       chat.messages.push(createChatMessage({ role: 'system', contentType: 'core_overview_update', text: '核心概述已更新', id: AppCore.generateMsgId() }, bubbleAt));
     }
 
@@ -2878,7 +2989,7 @@ var ChatModule = (function() {
     var pokeMatch = displayResponse.match(/\[\[POKE(?:\:[^\]]*)?\]\]/i);
     if (pokeMatch) {
       displayResponse = displayResponse.replace(pokeMatch[0], '').trim();
-      var aiName = getAIName();
+      var aiName = (proj && proj.aiName) ? proj.aiName : (store.aiName || 'warmbuddy');
       var userStatus = (proj && proj._userStatus) ? proj._userStatus : '';
       var pokeText = aiName + ' 戳了戳 mays，' + (userStatus ? '她' + userStatus : '她什么也没发生。');
       chat.messages.push(createChatMessage({ role: 'system', contentType: 'poke_notification', text: pokeText, id: AppCore.generateMsgId() }, bubbleAt));
@@ -2914,11 +3025,11 @@ var ChatModule = (function() {
 
     if (diaryWritten) {
       chat.messages.push(createChatMessage({ role: 'system', text: '在日记里写了点什么', id: AppCore.generateMsgId() }, bubbleAt));
-      renderChatMessages();
-      var dproj = getActiveProject();
-      var dchat = getActiveChatObj();
+      renderOwnerChat(owner);
+      var dproj = routeProject;
+      var dchat = owner.chat;
       var dwinName = (dproj && dchat) ? dchat.name : '';
-      var diaryAiName = getAIName();
+      var diaryAiName = (dproj && dproj.aiName) ? dproj.aiName : (store.aiName || 'warmbuddy');
       sendPushNotification(diaryAiName + ' · 日记', diaryAiName + '刚刚写了篇日记', { tag: 'diary-update', url: '/', requireInteraction: false });
       if (!displayResponse || displayResponse === fullResponse) {
         displayResponse = '嗯，已经写好了。你可以去 diary 页面看看～';
@@ -2930,7 +3041,7 @@ var ChatModule = (function() {
     var parsedBubbles = parseAIBubbles(cleanText);
 
     if (hasBubbleMarker && parsedBubbles.length > 0) {
-      await displayAIBubbles(parsedBubbles, chat, bubbleAt);
+      await displayAIBubbles(parsedBubbles, chat, bubbleAt, owner);
     } else if (parsedBubbles.length === 1) {
       var replyTo = parsedBubbles[0].replyTo;
       var text = parsedBubbles[0].text;
@@ -2940,7 +3051,7 @@ var ChatModule = (function() {
         if (replyTo) msgCard.replyTo = replyTo;
         if (pendingToolCalls) msgCard._toolCalls = pendingToolCalls;
         chat.messages.push(msgCard);
-        renderChatMessages();
+        renderOwnerChat(owner);
       } else {
         var sentences = splitSentences(text);
         if (sentences.length <= 1) {
@@ -2948,16 +3059,16 @@ var ChatModule = (function() {
           if (replyTo) msg1.replyTo = replyTo;
           if (pendingToolCalls) msg1._toolCalls = pendingToolCalls;
           chat.messages.push(msg1);
-          renderChatMessages();
+          renderOwnerChat(owner);
         } else {
-          await displaySentences(sentences, chat, bubbleAt, replyTo, pendingToolCalls);
+          await displaySentences(sentences, chat, bubbleAt, replyTo, pendingToolCalls, owner);
         }
       }
     } else {
       var mainMsg = createChatMessage({ role: 'ai', text: cleanText, id: AppCore.generateMsgId() }, bubbleAt);
       if (pendingToolCalls) mainMsg._toolCalls = pendingToolCalls;
       chat.messages.push(mainMsg);
-      renderChatMessages();
+      renderOwnerChat(owner);
     }
 
     var inputTokens = 0;
@@ -2981,7 +3092,7 @@ var ChatModule = (function() {
       estimatedTokens = tokenUsage && tokenUsage.total_tokens !== undefined
         ? tokenUsage.total_tokens
         : inputTokens + outputTokens;
-      AppCore.logTokenCall(store.activeChat, 'chat', inputTokens, outputTokens,
+      AppCore.logTokenCall(owner.chatId, 'chat', inputTokens, outputTokens,
         tokenUsage ? (tokenUsage.cache_read_input_tokens || 0) : 0,
         tokenUsage ? (tokenUsage.cache_creation_input_tokens || 0) : 0,
         cfg.model, {
@@ -2992,16 +3103,18 @@ var ChatModule = (function() {
         });
     }
 
-    renderChatMessages();
-    renderProjectList();
+    if (isOwnerCurrent(owner)) {
+      renderOwnerChat(owner);
+      renderProjectList();
+    }
 
     (AppCore.getModule('litterbox')||{}).trigger(userText, fullResponse);
     (AppCore.getModule('memory')||{}).applyForgettingCurve();
 
     chat.lastInteractionTime = new Date().toISOString();
 
-    SyncModule.syncProjectConfigToBackend(true);
-    SyncModule.scheduleMessageSync();
+    SyncModule.syncProjectConfigToBackend(true, owner.projectId, owner.chatId);
+    SyncModule.scheduleMessageSync(owner.projectId, owner.chatId);
     consumeSharedDiaryDeliveries(chat);
   }
 
@@ -3348,7 +3461,9 @@ var ChatModule = (function() {
         });
       }
 
-      if (store._pendingHandoff && store._pendingHandoff.package) {
+      var pendingHandoffProjectId = store._pendingHandoff && (store._pendingHandoff.projectId ||
+        (store._pendingHandoff.package && store._pendingHandoff.package.project_id));
+      if (store._pendingHandoff && store._pendingHandoff.package && pendingHandoffProjectId === p.id) {
         var ho = store._pendingHandoff;
         if (ho.recentMessages && ho.recentMessages.length > 0) {
           var hoMsgs = ho.recentMessages.map(function(m) {
@@ -3533,6 +3648,7 @@ var ChatModule = (function() {
     selectWindowInheritanceSource: selectWindowInheritanceSource,
     buildSystemPrompt: buildSystemPrompt,
     buildDynamicContextBlock: buildDynamicContextBlock,
+    saveCoreOverviewForOwner: saveCoreOverviewForOwner,
     buildRecentMsgIdBlock: buildRecentMsgIdBlock,
     buildCodexPromptContext: buildCodexPromptContext,
     getChatForContext: getChatForContext,

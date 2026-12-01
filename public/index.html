@@ -1289,7 +1289,7 @@ function applyForgettingCurve() { MemoryModule.applyForgettingCurve(); }
 function isWeekBoundary(mem, proj) { return MemoryModule.isWeekBoundary(mem, proj); }
 
 // [v3] Archivist fallback removed — AEMs only created via window LLM MEMORY marker
-function createAEMFromMarkers(reflection, userMsg, aiResponse, chat, memMarker) { MemoryModule.createAEMFromMarkers(reflection, userMsg, aiResponse, chat, memMarker); }
+function createAEMFromMarkers(reflection, userMsg, aiResponse, chat, memMarker, owner) { return MemoryModule.createAEMFromMarkers(reflection, userMsg, aiResponse, chat, memMarker, owner); }
 
 // ==================== SHORT-TERM MEMORY COMPRESSION (P4) ====================
 // Opt4: Group messages into conversation rounds
@@ -1304,16 +1304,16 @@ async function queueRoundCompression(chat, rounds) { MemoryModule.queueRoundComp
 function tokenizeChinese(text) { return MemoryModule.tokenizeChinese(text); }
 
 // ── BM25 Keyword Search ──
-function searchByBM25(query) { return MemoryModule.searchByBM25(query); }
+function searchByBM25(query, projectId) { return MemoryModule.searchByBM25(query, projectId); }
 
 // ── Affect Label Search ──
-function searchByAffect(queryLabels) { return MemoryModule.searchByAffect(queryLabels); }
+function searchByAffect(queryLabels, projectId) { return MemoryModule.searchByAffect(queryLabels, projectId); }
 
 // ── Semantic Key Overlap Search ──
-function searchBySemanticKey(queryKeywords) { return MemoryModule.searchBySemanticKey(queryKeywords); }
+function searchBySemanticKey(queryKeywords, projectId) { return MemoryModule.searchBySemanticKey(queryKeywords, projectId); }
 
 // ── Unified Search (three-path hybrid) ──
-function unifiedSearch(queryText) { return MemoryModule.unifiedSearch(queryText); }
+function unifiedSearch(queryText, projectId) { return MemoryModule.unifiedSearch(queryText, projectId); }
 
 // ==================== POLISH (P7): DEDUP / LRU / COLD START ====================
 // ── Memory Deduplication ──
@@ -1323,7 +1323,7 @@ function bigramOverlap(a, b) { return MemoryModule.bigramOverlap(a, b); }
 
 // ==================== v2.0 INSIGHTS DERIVATION ====================
 // Trigger check: called after AEM, USM, or diary/litterbox additions
-function checkDeriveInsightsTrigger(source) { MemoryModule.checkDeriveInsightsTrigger(source); }
+function checkDeriveInsightsTrigger(source, projectId) { MemoryModule.checkDeriveInsightsTrigger(source, projectId); }
 
 async function deriveRelationalInsights() {
   console.warn('[core-overview] async generation disabled; Core Overview is updated by the main chat marker only');
@@ -1431,7 +1431,7 @@ function onMemorySearch(query) {
     return;
   }
   // [v3] Use MemoryModule search
-  var legacyResults = unifiedSearch(query);
+  var legacyResults = unifiedSearch(query, store.activeProject);
   var mmResults = MemoryModule.search(store.activeProject, query);
   // Merge: MemoryModule results first, then legacy
   var results = mmResults.concat(legacyResults);
@@ -1784,7 +1784,7 @@ function toggleMemoryStar(pid,mid,layer){
   MemoryModule.buildRelatedEdges(pid, usm);
   // Remove from proj.memories
   proj.memories.splice(i, 1);
-  checkDeriveInsightsTrigger('usm');
+  checkDeriveInsightsTrigger('usm', pid);
   AppCore.saveStore();
   renderMemoryPanelBody();
   UIModule.toast('★ 升级为星标记忆');
@@ -2429,13 +2429,13 @@ function estimateTokens(text) { return ChatModule.estimateTokens(text); }
 function detectRecallIntent(userMessage) { return ChatModule.detectRecallIntent(userMessage); }
 
 // ── Content Retrieval Block Builder (Path B) ──
-function buildRetrievalBlock(userQuery) { return ChatModule.buildRetrievalBlock(userQuery); }
+function buildRetrievalBlock(userQuery, projectId) { return ChatModule.buildRetrievalBlock(userQuery, projectId); }
 
 // ── Evicted Message Write (event-triggered memory persistence) ──
-function queueEvictedMessageWrite(msg) { ChatModule.queueEvictedMessageWrite(msg); }
+function queueEvictedMessageWrite(msg, owner) { return ChatModule.queueEvictedMessageWrite(msg, owner); }
 
 // ── Window Handoff ──
-function triggerWindowHandoff(chat, msgs) { return ChatModule.triggerWindowHandoff(chat, msgs); }
+function triggerWindowHandoff(chat, msgs, owner) { return ChatModule.triggerWindowHandoff(chat, msgs, owner); }
 
 // ==================== MEMORY FILE IO v3.0 (MemoryModule) ====================
 
@@ -2555,7 +2555,7 @@ function extractMemoryMarker(text) { return ChatModule.extractMemoryMarker(text)
 
 function extractTodosFromResponse(text) { return ChatModule.extractTodosFromResponse(text); }
 
-function processReflection(reflection, userMsg, aiResponse, chat) { return ChatModule.processReflection(reflection, userMsg, aiResponse, chat); }
+function processReflection(reflection, userMsg, aiResponse, chat, owner) { return ChatModule.processReflection(reflection, userMsg, aiResponse, chat, owner); }
 
 function updateAffectGraph(aiLabel, userLabel) { ChatModule.updateAffectGraph(aiLabel, userLabel); }
 
@@ -2671,14 +2671,14 @@ function splitSentences(text) { return ChatModule.splitSentences(text); }
  * Display sentences one by one as separate chat messages with typing delays.
  * Each sentence becomes its own bubble, simulating a natural chat rhythm.
  */
-async function displaySentences(sentences, chat, startTime, replyTo) { ChatModule.displaySentences(sentences, chat, startTime, replyTo); }
+async function displaySentences(sentences, chat, startTime, replyTo, pendingToolCalls, owner) { ChatModule.displaySentences(sentences, chat, startTime, replyTo, pendingToolCalls, owner); }
 
 // ── AI bubble protocol: parse [[BUBBLE]] and [[REPLY:msgId]] markers ──
 function parseAIBubbles(rawText) { return ChatModule.parseAIBubbles(rawText); }
 
-async function displayAIBubbles(bubbles, chat, startTime) { ChatModule.displayAIBubbles(bubbles, chat, startTime); }
+async function displayAIBubbles(bubbles, chat, startTime, owner) { ChatModule.displayAIBubbles(bubbles, chat, startTime, owner); }
 
-async function triggerAIResponse(chat, userText, diaryIntent) { var m = AppCore.getModule('chat'); if (m && m.triggerAIResponse) return m.triggerAIResponse(chat, userText, diaryIntent); }
+async function triggerAIResponse(chat, userText, diaryIntent, options) { var m = AppCore.getModule('chat'); if (m && m.triggerAIResponse) return m.triggerAIResponse(chat, userText, diaryIntent, options); }
 
 // ── Multi-bubble draft management ──
 function stageDraftBubble() { var m = AppCore.getModule('chat'); if (m && m.stageDraftBubble) m.stageDraftBubble(); }
@@ -2848,10 +2848,10 @@ function saveBook(){
 // Lightweight wrapper
 function syncTodosToBackend() { SyncModule.syncTodosToBackend(); }
 function fetchTodosFromBackend(projectId) { SyncModule.fetchTodosFromBackend(projectId); }
-function buildChatContextSummary() { return SyncModule.buildChatContextSummary(); }
-function syncProjectConfigToBackend(updateChatTime) { SyncModule.syncProjectConfigToBackend(updateChatTime); }
-function syncMessagesToBackend() { SyncModule.syncMessagesToBackend(); }
-function scheduleMessageSync() { SyncModule.scheduleMessageSync(); }
+function buildChatContextSummary(projectId, chatId) { return SyncModule.buildChatContextSummary(projectId, chatId); }
+function syncProjectConfigToBackend(updateChatTime, projectId, chatId) { SyncModule.syncProjectConfigToBackend(updateChatTime, projectId, chatId); }
+function syncMessagesToBackend(projectId, chatId) { SyncModule.syncMessagesToBackend(projectId, chatId); }
+function scheduleMessageSync(projectId, chatId) { SyncModule.scheduleMessageSync(projectId, chatId); }
 function pullAllProjectEnabledStates() { return SyncModule.pullAllProjectEnabledStates(); }
 function reconcileFromBackend() { return SyncModule.reconcileFromBackend(); }
 function pollCloudData(projectId) { SyncModule.pollCloudData(projectId); }

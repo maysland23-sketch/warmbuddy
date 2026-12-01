@@ -298,12 +298,10 @@ var AppCore = (function() {
   }
 
   function getActiveChatObj() {
-    if (!_store || !_store.projects) return null;
-    for (var i = 0; i < _store.projects.length; i++) {
-      var chats = _store.projects[i].chats;
-      for (var j = 0; j < chats.length; j++) {
-        if (chats[j].id === _store.activeChat) return chats[j];
-      }
+    var project = getActiveProject();
+    if (!project || !Array.isArray(project.chats)) return null;
+    for (var i = 0; i < project.chats.length; i++) {
+      if (project.chats[i].id === _store.activeChat) return project.chats[i];
     }
     return null;
   }

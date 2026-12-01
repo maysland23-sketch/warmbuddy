@@ -9,7 +9,7 @@ var SyncModule = (function() {
   // ═══════════════════════════════════════════
   //  Internal state
   // ═══════════════════════════════════════════
-  var _syncMessagesTimer = null;
+  var _messageSyncTimers = { normal: Object.create(null), codex: Object.create(null) };
   var SYNC_BATCH_SIZE = 20;
   var CODEX_PROJECT_ID = 'codex-code-test';
   var CODEX_RUNTIME = 'codex-gateway';
@@ -207,12 +207,58 @@ var SyncModule = (function() {
   // ═══════════════════════════════════════════
   //  Config sync
   // ═══════════════════════════════════════════
-  function buildChatContextSummary() {
+  function resolveSyncOwner(projectId, chatId) {
     var store = AppCore.getStore();
-    var proj = getActiveProject(); if (!proj) return '';
-    var chat = getActiveChatObj();
+    var explicit = projectId !== undefined || chatId !== undefined;
+    if (explicit && (typeof projectId !== 'string' || !projectId || typeof chatId !== 'string' || !chatId)) {
+      console.warn('[sync] owner is incomplete; skipping sync');
+      return null;
+    }
+    var proj = explicit
+      ? (store.projects || []).find(function(item) { return item.id === projectId; })
+      : getActiveProject();
+    if (!proj) {
+      if (explicit) console.warn('[sync] owner project is unavailable; skipping sync');
+      return null;
+    }
+    var selectedChatId = explicit ? chatId : store.activeChat;
+    var chat = (proj.chats || []).find(function(item) { return item.id === selectedChatId; }) || null;
+    if (explicit && !chat) {
+      console.warn('[sync] owner chat is unavailable; skipping sync');
+      return null;
+    }
+    return { project: proj, chat: chat, explicit: explicit };
+  }
+
+  function captureSyncOwner(projectId, chatId) {
+    var context = resolveSyncOwner(projectId, chatId);
+    if (!context || !context.project || !context.chat) {
+      console.warn('[sync] owner chat is unavailable; skipping sync');
+      return null;
+    }
+    return { projectId: context.project.id, chatId: context.chat.id };
+  }
+
+  function scheduleOwnerSync(queueName, delay, owner, callback) {
+    var key = owner.projectId + '\u0000' + owner.chatId;
+    var queue = _messageSyncTimers[queueName];
+    if (queue[key]) clearTimeout(queue[key]);
+    queue[key] = setTimeout(function() {
+      delete queue[key];
+      callback(owner);
+    }, delay);
+  }
+
+  function buildChatContextSummary(projectId, chatId) {
+    var context = resolveSyncOwner(projectId, chatId);
+    if (!context) return '';
+    var store = AppCore.getStore();
+    var proj = context.project;
+    var chat = context.chat;
     var parts = [];
-    var cml = proj.id ? MemoryModule.getCML(proj.id) : null;
+    var cml = proj.id
+      ? (MemoryModule.getOwnedCML ? MemoryModule.getOwnedCML(proj.id) : MemoryModule.getCML(proj.id))
+      : null;
     if (cml && cml.aiEmotionalMemories && cml.aiEmotionalMemories.length > 0) {
       var recentAEM = cml.aiEmotionalMemories.slice(0, 3);
       var aemLines = [];
@@ -238,23 +284,25 @@ var SyncModule = (function() {
     return parts.join('\n\n');
   }
 
-  function syncProjectConfigToBackend(updateChatTime) {
+  function syncProjectConfigToBackend(updateChatTime, projectId, chatId) {
     var store = AppCore.getStore();
-    var proj = getActiveProject(); if (!proj) return;
+    var context = resolveSyncOwner(projectId, chatId);
+    if (!context) return;
+    var proj = context.project;
+    var chat = context.chat;
     if (proj.id === 'claude-code-test' || proj.runtime === 'agent-gateway' || proj.id === 'codex-code-test' || proj.runtime === 'codex-gateway') return;
-    var chat = getActiveChatObj();
-    var cfg = getActiveApiConfig();
-    var apiKey = cfg.apiKey || store.apiKey || '';
-    var endpoint = cfg.endpoint || store.apiEndpoint || 'https://api.deepseek.com/v1/chat/completions';
+    var cfg = (context.explicit ? proj.apiConfig : getActiveApiConfig()) || {};
+    var apiKey = cfg.apiKey || (context.explicit ? '' : store.apiKey || '');
+    var endpoint = cfg.endpoint || (context.explicit ? '' : store.apiEndpoint || 'https://api.deepseek.com/v1/chat/completions');
     var enabledVal = cfg.enabled !== false;
-    var ais = getActiveChatAiSettings();
+    var ais = chat && chat.aiSettings ? chat.aiSettings : (context.explicit ? {} : getActiveChatAiSettings());
     var config = {
       apiKey: apiKey, endpoint: endpoint, model: cfg.model || 'deepseek-chat',
       enabled: enabledVal,
-      aiName: getAIName(),
+      aiName: context.explicit ? (proj.aiName || store.aiName || 'warmbuddy') : getAIName(),
       _chatId: chat ? chat.id : '',
       systemPrompt: proj.preference || '',
-      chatSummary: buildChatContextSummary(),
+      chatSummary: buildChatContextSummary(proj.id, chat && chat.id),
       coreOverview: (function() {
         if (typeof MemoryModule !== 'undefined' && MemoryModule.getCoreOverview) {
           var co = MemoryModule.getCoreOverview(proj.id);
@@ -368,8 +416,11 @@ var SyncModule = (function() {
   }
 
   function scheduleCodexMessageSync(projectId, chatId) {
-    if (_syncMessagesTimer) clearTimeout(_syncMessagesTimer);
-    _syncMessagesTimer = setTimeout(function() { syncCodexMessagesToBackend(projectId, chatId); }, 500);
+    var owner = captureSyncOwner(projectId, chatId);
+    if (!owner) return;
+    scheduleOwnerSync('codex', 500, owner, function(capturedOwner) {
+      syncCodexMessagesToBackend(capturedOwner.projectId, capturedOwner.chatId);
+    });
   }
 
   function codexCloudMessageToLocal(row) {
@@ -545,11 +596,14 @@ var SyncModule = (function() {
     return { complete: complete, rows: rowsSeen };
   }
 
-  function syncMessagesToBackend() {
+  function syncMessagesToBackend(projectId, chatId) {
     var store = AppCore.getStore();
-    var proj = getActiveProject(); if (!proj) return;
-    if (isCodexProject(proj)) return syncCodexMessagesToBackend(proj.id, store.activeChat);
-    var chat = getActiveChatObj(); if (!chat || !chat.messages) return;
+    var context = resolveSyncOwner(projectId, chatId);
+    if (!context) return;
+    var proj = context.project;
+    var chat = context.chat;
+    if (!chat || !chat.messages) return;
+    if (isCodexProject(proj)) return syncCodexMessagesToBackend(proj.id, chat.id);
     var unsynced = [];
     for (var i = 0; i < chat.messages.length; i++) {
       var m = chat.messages[i];
@@ -602,13 +656,12 @@ var SyncModule = (function() {
     sendBatch(0);
   }
 
-  function scheduleMessageSync() {
-    if (_syncMessagesTimer) clearTimeout(_syncMessagesTimer);
-    _syncMessagesTimer = setTimeout(function() {
-      var project = getActiveProject();
-      if (isCodexProject(project)) syncCodexMessagesToBackend(project.id, AppCore.getStore().activeChat);
-      else syncMessagesToBackend();
-    }, 2000);
+  function scheduleMessageSync(projectId, chatId) {
+    var owner = captureSyncOwner(projectId, chatId);
+    if (!owner) return;
+    scheduleOwnerSync('normal', 2000, owner, function(capturedOwner) {
+      syncMessagesToBackend(capturedOwner.projectId, capturedOwner.chatId);
+    });
   }
 
   function getLocalTimestampParts(isoString) {

@@ -249,6 +249,21 @@
     },
 
     /**
+     * Read memory layers for retrieval/injection without relabeling legacy data.
+     * Records with an explicit conflicting source project are excluded; records
+     * without sourceProjectId remain available as legacy data.
+     */
+    getOwnedCML: function(projectId) {
+      var c = _cache[projectId];
+      if (!c) return null;
+      return {
+        aiEmotionalMemories: filterOwnedMemories(c.aems, projectId),
+        userStarredMemories: filterOwnedMemories(c.usms, projectId),
+        diaryAndLitterbox: filterOwnedMemories(c.dlbs, projectId)
+      };
+    },
+
+    /**
      * Synchronous read of the core overview (Coreview).
      * @param {string} projectId
      * @returns {{text:string, updatedAt:string, updatedBy:string, history:Array}|null}
@@ -312,14 +327,16 @@
           var ltmIdx = findIndexById(proj.memories || [], id);
           if (ltmIdx >= 0) { mem = proj.memories[ltmIdx]; layer = 'long_term'; }
         }
-        if (!mem) continue;
-        results.push({
+        if (!mem || !isMemorySourceAllowed(mem, projectId)) continue;
+        var result = {
           id: id,
           content: mem.summary || mem.content || '',
           type: mem.type || 'aem',
           layer: layer,
           score: scores[id]
-        });
+        };
+        copySourceProjectId(result, mem);
+        results.push(result);
       }
       results.sort(function(a, b) { return b.score - a.score; });
       return results.slice(0, 10);
@@ -712,19 +729,21 @@
     getRetention: function(){ return RETENTION; },
 
     // ── USM generation: standalone fetch with identity context ──
-    generateUSM: async function(usmId, rawDialogue) {
-      var store = AppCore.getStore();
-      var cfg = AppCore.getActiveApiConfig();
+    generateUSM: async function(usmId, rawDialogue, owner) {
+      var resolvedOwner = resolveOwner(owner, true);
+      if (!resolvedOwner) return;
+      var projectId = resolvedOwner.projectId;
+      var chatId = resolvedOwner.chatId;
+      var cfg = resolvedOwner.apiConfig;
       if (!cfg || !cfg.apiKey) {
         console.log('[USM] No API key configured, skip generation');
         return;
       }
-      var proj = AppCore.getActiveProject();
-      var chat = AppCore.getActiveChatObj();
-      if (!proj || !chat) return;
+      var proj = resolvedOwner.project;
+      var chat = resolvedOwner.chat;
 
       // Identity: Core overview
-      var co = _cache[store.activeProject] && _cache[store.activeProject].coreOverview;
+      var co = _cache[projectId] && _cache[projectId].coreOverview;
       var coreText = co && co.text ? co.text.slice(0, 500) : '';
 
       // Recent 10 rounds of conversation
@@ -740,7 +759,7 @@
       }
 
       // Latest 3 USMs + AEMs
-      var cml = MemoryModule.getCML(store.activeProject);
+      var cml = MemoryModule.getOwnedCML(projectId);
       var recentUSMs = (cml && cml.userStarredMemories || []).slice(0, 3);
       var recentAEMs = (cml && cml.aiEmotionalMemories || []).slice(0, 3);
       var usmContext = recentUSMs.length > 0 ? '【最近USM3条】\n' + recentUSMs.map(function(u) { return (u.summary || '').slice(0, 50); }).join('\n') + '\n\n' : '';
@@ -769,7 +788,7 @@
         var interactionId = 'int_' + AppCore.gid('');
         var resp = await fetch(AppCore.BACKEND_URL + '/api/chat', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ apiKey: cfg.apiKey, endpoint: cfg.endpoint, model: cfg.model, projectId: store.activeProject, windowId: store.activeChat, interactionId: interactionId,
+          body: JSON.stringify({ apiKey: cfg.apiKey, endpoint: cfg.endpoint, model: cfg.model, projectId: projectId, windowId: chatId, interactionId: interactionId,
             tokenContext: { actionType: 'usm', interactionId: interactionId },
             messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: userPrompt }] })
         });
@@ -778,7 +797,7 @@
         if (data.usageEvents && data.usageEvents.length) {
           data.usageEvents.forEach(function(event) { AppCore.recordTokenEvent(event); });
         } else if (data.usage) {
-          AppCore.logTokenCall(store.activeChat, 'usm',
+          AppCore.logTokenCall(chatId, 'usm',
             data.usage.input_tokens || data.usage.prompt_tokens || 0,
             data.usage.output_tokens || data.usage.completion_tokens || 0,
             data.usage.cache_read_input_tokens || 0,
@@ -796,14 +815,18 @@
         if (secondary === '留空' || secondary === '空' || secondary === '') secondary = null;
         var keywords = kwMatch ? _splitKeywords(kwMatch[1]) : [];
         if (summary && summary.length >= 3) {
-          MemoryModule.update(store.activeProject, usmId, {
+          if (!resolveOwner({ projectId: projectId, chatId: chatId, apiConfig: cfg }, true)) {
+            console.warn('[USM] Owner no longer exists; generation result discarded');
+            return;
+          }
+          MemoryModule.update(projectId, usmId, {
             summary: summary, primaryLabel: primary, secondaryLabel: secondary,
             semanticKeywords: keywords, emotionalLabels: []
           });
           var usmObj = null;
-          var usms = (_cache[store.activeProject] && _cache[store.activeProject].usms) || [];
+          var usms = (_cache[projectId] && _cache[projectId].usms) || [];
           for (var ui = 0; ui < usms.length; ui++) { if (usms[ui].id === usmId) { usmObj = usms[ui]; break; } }
-          if (usmObj) MemoryModule.buildRelatedEdges(store.activeProject, usmObj);
+          if (usmObj) MemoryModule.buildRelatedEdges(projectId, usmObj);
           AppCore.saveStore();
           console.log('[USM] Generated:', summary);
         } else {
@@ -942,16 +965,15 @@
       }
     },
 
-    unifiedSearch: function(queryText) {
-      if (!queryText || queryText.trim().length === 0) return [];
+    unifiedSearch: function(queryText, projectId) {
+      if (!queryText || queryText.trim().length === 0 || !projectId) return [];
       var query = queryText.trim();
-      var projectId = AppCore.getStore().activeProject;
       var queryTerms = MemoryModule.tokenizeChinese(query);
       var bm25Results = MemoryModule.search(projectId, query);
       var knownLabels = ['被触动','想追问但没问','克制后反弹','克制表达','放松','警觉','脆弱','调皮','疲惫','兴奋','回避','坦诚','平静在场','安心','落空','感伤','心动','骄傲','担心','依赖','低落'];
       var matchedLabels = knownLabels.filter(function(l) { return query.indexOf(l) >= 0 || l.indexOf(query) >= 0; });
-      var affectResults = matchedLabels.length > 0 ? MemoryModule.searchByAffect(matchedLabels) : [];
-      var semanticResults = MemoryModule.searchBySemanticKey(queryTerms);
+      var affectResults = matchedLabels.length > 0 ? MemoryModule.searchByAffect(matchedLabels, projectId) : [];
+      var semanticResults = MemoryModule.searchBySemanticKey(queryTerms, projectId);
       var merged = {};
       for (var i = 0; i < bm25Results.length; i++) {
         var r = bm25Results[i];
@@ -975,24 +997,31 @@
           merged[r.id] = r;
         }
       }
-      return Object.values(merged).sort(function(a, b) { return (b._score || 0) - (a._score || 0); }).slice(0, 15);
+      return Object.values(merged)
+        .filter(function(result) { return isResultSourceAllowed(result, projectId); })
+        .sort(function(a, b) { return (b._score || 0) - (a._score || 0); })
+        .slice(0, 15);
     },
 
-    searchByBM25: function(query) {
-      var projectId = AppCore.getStore().activeProject;
+    searchByBM25: function(query, projectId) {
+      if (!projectId) return [];
       var results = MemoryModule.search(projectId, query);
-      return results.map(function(r) { return { id: r.id, score: r.score, content: r.content, type: r.type, layer: r.layer }; });
+      return results.map(function(r) {
+        var copy = { id: r.id, score: r.score, content: r.content, type: r.type, layer: r.layer };
+        if (r.sourceProjectId) copy.sourceProjectId = r.sourceProjectId;
+        return copy;
+      });
     },
 
-    searchByAffect: function(queryLabels) {
-      if (!queryLabels || queryLabels.length === 0) return [];
-      var projectId = AppCore.getStore().activeProject;
+    searchByAffect: function(queryLabels, projectId) {
+      if (!queryLabels || queryLabels.length === 0 || !projectId) return [];
       var c = _cache[projectId];
       if (!c) return [];
       var results = [];
       var aems = c.aems || [];
       for (var ci = 0; ci < aems.length; ci++) {
         var aem = aems[ci];
+        if (!isMemorySourceAllowed(aem, projectId)) continue;
         var aiLabel = (aem.aiSelfEval && aem.aiSelfEval.label) || '';
         var userLabel = (aem.userStateAtTime && aem.userStateAtTime.label) || '';
         var matched = [];
@@ -1005,6 +1034,7 @@
           aemCopy.content = aem.summary || aemCopy.content || '';
           aemCopy._score = intensity * matched.length;
           aemCopy._source = 'affect';
+          copySourceProjectId(aemCopy, aem);
           results.push(aemCopy);
         }
       }
@@ -1012,11 +1042,11 @@
       return results.slice(0, 10);
     },
 
-    searchBySemanticKey: function(queryKeywords) {
-      if (!queryKeywords || queryKeywords.length === 0) return [];
+    searchBySemanticKey: function(queryKeywords, projectId) {
+      if (!queryKeywords || queryKeywords.length === 0 || !projectId) return [];
       var results = [];
       function pushIfMatch(mem) {
-        if (!mem || !mem.semanticKey) return;
+        if (!mem || !mem.semanticKey || !isMemorySourceAllowed(mem, projectId)) return;
         var memKeys = mem.semanticKey.split(/[,，]/).map(function(k) { return k.trim(); }).filter(Boolean);
         var overlap = 0;
         for (var qk = 0; qk < queryKeywords.length; qk++) {
@@ -1030,19 +1060,18 @@
           memCopy.content = mem.summary || mem.content || '';
           memCopy._score = overlap * 3;
           memCopy._source = 'semantic';
+          copySourceProjectId(memCopy, mem);
           results.push(memCopy);
         }
       }
-      var projects = AppCore.getStore().projects;
-      for (var pi = 0; pi < projects.length; pi++) {
-        var proj = projects[pi];
-        var mems = proj.memories || [];
-        for (var mi = 0; mi < mems.length; mi++) pushIfMatch(mems[mi]);
-        // USMs may also carry a semanticKey (carried over on LTM→USM upgrade)
-        var usmC = _cache[proj.id];
-        var usms = (usmC && usmC.usms) || [];
-        for (var ui = 0; ui < usms.length; ui++) pushIfMatch(usms[ui]);
-      }
+      var proj = _findProject(projectId);
+      if (!proj) return [];
+      var mems = proj.memories || [];
+      for (var mi = 0; mi < mems.length; mi++) pushIfMatch(mems[mi]);
+      // USMs may also carry a semanticKey (carried over on LTM→USM upgrade)
+      var usmC = _cache[projectId];
+      var usms = (usmC && usmC.usms) || [];
+      for (var ui = 0; ui < usms.length; ui++) pushIfMatch(usms[ui]);
       results.sort(function(a, b) { return b._score - a._score; });
       return results.slice(0, 10);
     },
@@ -1083,7 +1112,7 @@
       if (!proj) return false;
       var c = (content || '').trim().toLowerCase();
       if (c.length < 10) return false;
-      var cml = MemoryModule.getCML(proj.id);
+      var cml = MemoryModule.getOwnedCML(proj.id);
       var allSummaries = [];
       if (cml) {
         for (var i = 0; i < (cml.aiEmotionalMemories || []).length; i++) { allSummaries.push(cml.aiEmotionalMemories[i].summary || ''); }
@@ -1115,10 +1144,11 @@
     },
 
     createAEMFromMarkers: function(reflection, userMsg, aiResponse, chat, memMarker, owner) {
-      owner = owner || {};
-      var ownerStore = AppCore.getStore();
-      var ownerProjectId = owner.projectId || ownerStore.activeProject;
-      var ownerChatId = owner.chatId || ownerStore.activeChat;
+      if (!reflection || !memMarker || !memMarker.summary) return false;
+      var resolvedOwner = resolveOwner(owner, true);
+      if (!resolvedOwner) return false;
+      var ownerProjectId = resolvedOwner.projectId;
+      var ownerChatId = resolvedOwner.chatId;
       var id = 'aem' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
       var ts = new Date().toISOString();
       var rawDialogue = [];
@@ -1151,7 +1181,8 @@
       };
       MemoryModule.addAEM(ownerProjectId, aem);
       MemoryModule.buildRelatedEdges(ownerProjectId, aem);
-      if (chat) chat.messages.push(ChatTimeModule.createMessage({ role: 'system', text: '有什么被记住了' }, new Date()));
+      if (resolvedOwner.chat) resolvedOwner.chat.messages.push(ChatTimeModule.createMessage({ role: 'system', text: '有什么被记住了' }, new Date()));
+      return true;
     },
 
     groupMessagesIntoRounds: function(messages) {
@@ -1251,12 +1282,16 @@
       }
     },
 
-    checkDeriveInsightsTrigger: function(source) {
-      var ms = AppCore.getStore().memorySystem;
-      if (source === 'aem') {
-        ms._aemSinceLastDerive = (ms._aemSinceLastDerive || 0) + 1;
-      } else if (source === 'usm') {
-        ms._usmSinceLastDerive = (ms._usmSinceLastDerive || 0) + 1;
+    checkDeriveInsightsTrigger: function(source, projectId) {
+      if (typeof projectId !== 'string' || !projectId) {
+        console.warn('[MemoryModule] derive trigger owner is missing; skipping');
+        return;
+      }
+      if (source === 'aem' || source === 'usm') {
+        ensureCacheEntry(projectId);
+        var triggers = _cache[projectId].deriveTriggers;
+        if (source === 'aem') triggers.aemSince = (triggers.aemSince || 0) + 1;
+        if (source === 'usm') triggers.usmSince = (triggers.usmSince || 0) + 1;
       }
     },
 
@@ -1611,7 +1646,7 @@
 
       var linked = 0;
       for (i = 0; i < candidates.length && linked < 5; i++) {
-        if (!_isEdgeEligible(candidates[i])) continue;
+        if (!_isEdgeEligible(candidates[i]) || !isMemorySourceAllowed(candidates[i], projectId)) continue;
         if (_edgesMatch(newMem, candidates[i])) { _linkTwo(newMem, candidates[i]); linked++; }
       }
       MemoryModule.save(projectId);
@@ -1998,6 +2033,78 @@
       if (projects[pj].id === projectId) return projects[pj];
     }
     return null;
+  }
+
+  function declaredSourceProjectId(mem) {
+    if (!mem || typeof mem.sourceProjectId !== 'string') return '';
+    return mem.sourceProjectId.trim();
+  }
+
+  function isMemorySourceAllowed(mem, projectId) {
+    var sourceProjectId = declaredSourceProjectId(mem);
+    if (!sourceProjectId || sourceProjectId === projectId) return true;
+    console.warn('[MemoryModule] retrieval source conflict; memory excluded');
+    return false;
+  }
+
+  function isResultSourceAllowed(result, projectId) {
+    if (!result || !result.sourceProjectId) return true;
+    if (result.sourceProjectId === projectId) return true;
+    console.warn('[MemoryModule] retrieval result source conflict; result excluded');
+    return false;
+  }
+
+  function copySourceProjectId(target, mem) {
+    var sourceProjectId = declaredSourceProjectId(mem);
+    if (sourceProjectId) target.sourceProjectId = sourceProjectId;
+    return target;
+  }
+
+  function filterOwnedMemories(memories, projectId) {
+    return (memories || []).filter(function(mem) { return isMemorySourceAllowed(mem, projectId); });
+  }
+
+  function snapshotApiConfig(config) {
+    if (!config || typeof config !== 'object') return null;
+    return {
+      apiKey: typeof config.apiKey === 'string' ? config.apiKey : '',
+      endpoint: typeof config.endpoint === 'string' ? config.endpoint : '',
+      model: typeof config.model === 'string' ? config.model : '',
+      enabled: config.enabled !== false
+    };
+  }
+
+  function resolveOwner(owner, requireChat) {
+    if (!owner || typeof owner.projectId !== 'string' || !owner.projectId) {
+      console.warn('[MemoryModule] owner project is missing; skipping background write');
+      return null;
+    }
+    var project = _findProject(owner.projectId);
+    if (!project) {
+      console.warn('[MemoryModule] owner project is unavailable; skipping background write');
+      return null;
+    }
+    var chat = null;
+    if (requireChat) {
+      if (typeof owner.chatId !== 'string' || !owner.chatId || !Array.isArray(project.chats)) {
+        console.warn('[MemoryModule] owner chat is missing; skipping background write');
+        return null;
+      }
+      for (var i = 0; i < project.chats.length; i++) {
+        if (project.chats[i].id === owner.chatId) { chat = project.chats[i]; break; }
+      }
+      if (!chat) {
+        console.warn('[MemoryModule] owner chat is unavailable; skipping background write');
+        return null;
+      }
+    }
+    return {
+      projectId: owner.projectId,
+      chatId: owner.chatId || '',
+      apiConfig: snapshotApiConfig(owner.apiConfig),
+      project: project,
+      chat: chat
+    };
   }
 
   function _findMemAnywhere(projectId, id) {
