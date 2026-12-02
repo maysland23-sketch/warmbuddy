@@ -2943,22 +2943,9 @@ function injectArtifactMarkers(text){
 }
 
 function resolveArtifactRefs(text){
-  if (!text) return text;
-  var chat = getActiveChatObj();
-  var artifacts = chat ? (chat.artifacts || []) : [];
-  if (artifacts.length === 0) return text;
-  return text.replace(/\[\[FILE:([^\]]+)\]\]/g, function(fullMatch, artId) {
-    var art = artifacts.find(function(a) { return a.id === artId; });
-    if (!art) return fullMatch;
-    if (art.mimeType && art.mimeType.startsWith('image/')) {
-      return '<div class="artifact-msg-image" data-action="openArtifactById" data-args="' + art.id + '"><img src="' + art.content + '" style="max-width:200px;max-height:200px;border-radius:8px;cursor:pointer;" title="' + AppCore.escapeHtml(art.name) + '"><div style="font-size:10px;color:var(--text-lighter);margin-top:2px;">🖼 ' + AppCore.escapeHtml(art.name) + '</div></div>';
-    }
-    return '<div class="artifact-msg-file" data-action="openArtifactById" data-args="' + art.id + '" style="display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border:1px solid var(--border);border-radius:8px;cursor:pointer;background:var(--bg);margin:4px 0;">' +
-      '<span style="font-size:18px;">📎</span>' +
-      '<span style="font-size:11px;color:var(--text);">' + AppCore.escapeHtml(art.name) + '</span>' +
-      '<span style="font-size:9px;color:var(--text-lighter);">' + (art.size>1024?(art.size/1024).toFixed(1)+'KB':art.size+'B') + '</span>' +
-    '</div>';
-  });
+  var artifacts = AppCore.getModule && AppCore.getModule('artifacts');
+  if (!artifacts || !artifacts.resolveRefs) return text;
+  return artifacts.resolveRefs(text);
 }
 
 function openArtifactById(id) { var m = AppCore.getModule('artifacts'); if (m) m.openViewer(id); }

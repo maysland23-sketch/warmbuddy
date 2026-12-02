@@ -966,25 +966,316 @@ var ChatModule = (function() {
   // ═══════════════════════════════════════════
   //  Sanitize
   // ═══════════════════════════════════════════
+  function mergeProtectedRanges(ranges) {
+    var sorted = (ranges || []).filter(function(range) {
+      return range && Number.isInteger(range.start) && Number.isInteger(range.end) && range.end > range.start;
+    }).sort(function(a, b) { return a.start - b.start || a.end - b.end; });
+    var merged = [];
+    sorted.forEach(function(range) {
+      var last = merged[merged.length - 1];
+      if (last && range.start <= last.end) last.end = Math.max(last.end, range.end);
+      else merged.push({ start: range.start, end: range.end });
+    });
+    return merged;
+  }
+
+  function rangeOverlapsProtected(start, end, ranges) {
+    return (ranges || []).some(function(range) { return start < range.end && end > range.start; });
+  }
+
+  function maskProtectedRanges(text, ranges) {
+    var chars = text.split('');
+    (ranges || []).forEach(function(range) {
+      for (var i = range.start; i < range.end && i < chars.length; i++) {
+        if (chars[i] !== '\n' && chars[i] !== '\r') chars[i] = ' ';
+      }
+    });
+    return chars.join('');
+  }
+
+  function lineInfo(text) {
+    var lines = [];
+    var start = 0;
+    while (start <= text.length) {
+      var newline = text.indexOf('\n', start);
+      var end = newline >= 0 ? newline + 1 : text.length;
+      var lineEnd = newline >= 0 ? newline : text.length;
+      if (lineEnd > start && text.charAt(lineEnd - 1) === '\r') lineEnd--;
+      lines.push({ start: start, end: end, content: text.slice(start, lineEnd) });
+      if (newline < 0) break;
+      start = end;
+    }
+    return lines;
+  }
+
+  var ARTIFACT_START_RE = /^<!--\s*ARTIFACT_START:(html|file):([\s\S]*?)-->/i;
+  var ARTIFACT_END_TOKEN = '<!--ARTIFACT_END-->';
+  var SIMPLE_CONTROL_START_RE = /^<!--\s*(REFLECT|MEMORY)\b/i;
+  var BLOCK_CONTROL_START_RE = /^<!--\s*(DIARY:(?:write|reply)|LITTER(?::[^>]*?)?)\s*-->/i;
+  var LINE_CONTROL_PREFIX_RE = /^(?:MESSAGE|LITTER|DIARY|EMAIL|TODO):[ \t]*/i;
+
+  function protocolCommentStart(text, start) {
+    var rest = text.slice(start);
+    var simple = rest.match(SIMPLE_CONTROL_START_RE);
+    if (simple) return { mode: 'simple', name: simple[1], openEnd: start + simple[0].length };
+    var block = rest.match(BLOCK_CONTROL_START_RE);
+    if (block) return { mode: 'block', name: block[1], openEnd: start + block[0].length };
+    return null;
+  }
+
+  function findProtocolCommentRange(text, start, info, linesByStart) {
+    // DIARY/LITTER bodies are ordinary data, not structured protocol payloads.
+    // Once their opener is recognized, only the matching family close may end
+    // the block; quotes, Markdown fences, artifacts, and nested examples must
+    // never change that boundary or become recovery points.
+    if (info.mode === 'block') {
+      var blockName = /^DIARY:/i.test(info.name) ? 'DIARY' : 'LITTER';
+      var blockEndRe = new RegExp('^<!--\\s*\\/' + blockName + '\\s*-->', 'i');
+      for (var blockIndex = info.openEnd; blockIndex < text.length; blockIndex++) {
+        var matchingEnd = text.slice(blockIndex).match(blockEndRe);
+        if (matchingEnd) return { end: blockIndex + matchingEnd[0].length, incomplete: false };
+      }
+      return { end: text.length, incomplete: true };
+    }
+
+    var i = info.openEnd;
+    var inString = false;
+    var escaped = false;
+    var openFence = null;
+
+    while (i < text.length) {
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (text.charAt(i) === '\\') escaped = true;
+        else if (text.charAt(i) === '"') inString = false;
+        i++;
+        continue;
+      }
+
+      var line = linesByStart[i];
+      if (line) {
+        var fenceMatch = line.content.match(/^[ \t]{0,3}(`{3,}|~{3,})[^\r\n]*$/);
+        if (openFence) {
+          var closeRe = new RegExp('^[ \\t]{0,3}' + openFence.char + '{' + openFence.length + ',}[ \\t]*$');
+          if (closeRe.test(line.content)) openFence = null;
+          i = line.end;
+          continue;
+        }
+        if (fenceMatch) {
+          openFence = { char: fenceMatch[1].charAt(0), length: fenceMatch[1].length };
+          i = line.end;
+          continue;
+        }
+        if (/^[ \t]{0,3}>/.test(line.content)) {
+          i = line.end;
+          continue;
+        }
+      }
+
+      var artifactStart = text.slice(i).match(ARTIFACT_START_RE);
+      if (artifactStart) {
+        var artifactEndIndex = text.indexOf(ARTIFACT_END_TOKEN, i + artifactStart[0].length);
+        if (artifactEndIndex < 0) return { end: text.length, incomplete: true };
+        i = artifactEndIndex + ARTIFACT_END_TOKEN.length;
+        continue;
+      }
+
+      if (text.charAt(i) === '"') {
+        inString = true;
+        i++;
+        continue;
+      }
+      if (info.mode === 'simple' && text.slice(i, i + 3) === '-->') {
+        return { end: i + 3, incomplete: false };
+      }
+      if (i > start && protocolCommentStart(text, i)) {
+        return { end: i, incomplete: true };
+      }
+      i++;
+    }
+    return { end: text.length, incomplete: true };
+  }
+
+  function extractOpaqueBlockBody(raw, blockName) {
+    raw = String(raw || '');
+    var openerEnd = raw.indexOf('-->');
+    if (openerEnd < 0) return null;
+    var bodyWithEnd = raw.slice(openerEnd + 3);
+    var endRe = new RegExp('<!--\\s*\\/' + blockName + '\\s*-->$', 'i');
+    var endMatch = bodyWithEnd.match(endRe);
+    if (!endMatch) return null;
+    return bodyWithEnd.slice(0, bodyWithEnd.length - endMatch[0].length);
+  }
+
+  function scanDisplayContexts(text) {
+    text = String(text || '');
+    var protectedRanges = [];
+    var artifactRanges = [];
+    var incompleteArtifactRanges = [];
+    var controlCandidates = [];
+    var lines = lineInfo(text);
+    var linesByStart = {};
+    lines.forEach(function(line) { linesByStart[line.start] = line; });
+
+    for (var i = 0; i < text.length;) {
+      var line = linesByStart[i];
+      if (line) {
+        var fenceMatch = line.content.match(/^[ \t]{0,3}(`{3,}|~{3,})[^\r\n]*$/);
+        if (fenceMatch) {
+          var fenceEnd = line.end;
+          var fenceClosed = false;
+          var closeRe = new RegExp('^[ \\t]{0,3}' + fenceMatch[1].charAt(0) + '{' + fenceMatch[1].length + ',}[ \\t]*$');
+          var lineIndex = lines.indexOf(line);
+          for (var fi = lineIndex + 1; fi < lines.length; fi++) {
+            if (closeRe.test(lines[fi].content)) {
+              fenceEnd = lines[fi].end;
+              fenceClosed = true;
+              break;
+            }
+          }
+          protectedRanges.push({ start: i, end: fenceClosed ? fenceEnd : text.length });
+          i = fenceClosed ? fenceEnd : text.length;
+          continue;
+        }
+        if (/^[ \t]{0,3}>/.test(line.content)) {
+          protectedRanges.push({ start: i, end: line.end });
+          i = line.end;
+          continue;
+        }
+        var linePrefix = line.content.match(LINE_CONTROL_PREFIX_RE);
+        if (linePrefix) {
+          controlCandidates.push({ kind: 'linePrefix', start: i, end: i + linePrefix[0].length, raw: linePrefix[0] });
+          i += linePrefix[0].length;
+          continue;
+        }
+      }
+
+      var artifactStart = text.slice(i).match(ARTIFACT_START_RE);
+      if (artifactStart) {
+        var artifactStartEnd = i + artifactStart[0].length;
+        var artifactEndIndex = text.indexOf(ARTIFACT_END_TOKEN, artifactStartEnd);
+        if (artifactEndIndex < 0) {
+          var incompleteArtifact = { start: i, end: text.length };
+          incompleteArtifactRanges.push(incompleteArtifact);
+          protectedRanges.push(incompleteArtifact);
+          break;
+        }
+        var artifactEnd = artifactEndIndex + ARTIFACT_END_TOKEN.length;
+        artifactRanges.push({
+          start: i,
+          end: artifactEnd,
+          headerEnd: artifactStartEnd,
+          contentStart: artifactStartEnd,
+          contentEnd: artifactEndIndex,
+          type: artifactStart[1].toLowerCase(),
+          name: artifactStart[2].trim()
+        });
+        protectedRanges.push({ start: i, end: artifactEnd });
+        i = artifactEnd;
+        continue;
+      }
+
+      var protocol = protocolCommentStart(text, i);
+      if (protocol) {
+        var protocolRange = findProtocolCommentRange(text, i, protocol, linesByStart);
+        controlCandidates.push({
+          kind: 'comment',
+          name: protocol.name,
+          start: i,
+          end: protocolRange.end,
+          raw: text.slice(i, protocolRange.end),
+          incomplete: protocolRange.incomplete
+        });
+        i = protocolRange.end;
+        continue;
+      }
+
+      if (text.slice(i, i + 2) === '[[') {
+        var bracketEnd = bracketSpanEnd(text, i);
+        var bracketRaw = text.slice(i, bracketEnd);
+        controlCandidates.push({
+          kind: 'bracket', start: i, end: bracketEnd, raw: bracketRaw,
+          incomplete: bracketRaw.slice(-2) !== ']]'
+        });
+        i = bracketEnd;
+        continue;
+      }
+
+      if (text.charAt(i) !== '`') { i++; continue; }
+      var runEnd = i + 1;
+      while (runEnd < text.length && text.charAt(runEnd) === '`') runEnd++;
+      var run = text.slice(i, runEnd);
+      var close = text.indexOf(run, runEnd);
+      var inlineEnd = close >= 0 ? close + run.length : text.length;
+      protectedRanges.push({ start: i, end: inlineEnd });
+      i = inlineEnd;
+    }
+
+    protectedRanges = mergeProtectedRanges(protectedRanges.concat(artifactRanges, incompleteArtifactRanges));
+    var controlRanges = controlCandidates.map(function(candidate) {
+      return { start: candidate.start, end: candidate.end };
+    });
+    var maskedControlRanges = controlCandidates.filter(function(candidate) {
+      return !(candidate.kind === 'bracket' && /^\[\[FILE:[^\[\]]+\]\]$/i.test(candidate.raw));
+    }).map(function(candidate) {
+      return { start: candidate.start, end: candidate.end };
+    });
+    var maskedRanges = mergeProtectedRanges(protectedRanges.concat(maskedControlRanges));
+    return {
+      source: text,
+      protectedRanges: protectedRanges,
+      artifactRanges: artifactRanges,
+      incompleteArtifactRanges: incompleteArtifactRanges,
+      controlCandidates: controlCandidates,
+      controlRanges: controlRanges,
+      maskedText: maskProtectedRanges(text, maskedRanges)
+    };
+  }
+
+  function removeTextRanges(text, ranges) {
+    var merged = mergeProtectedRanges(ranges);
+    var result = '';
+    var cursor = 0;
+    merged.forEach(function(range) {
+      result += text.slice(cursor, range.start);
+      cursor = range.end;
+    });
+    return result + text.slice(cursor);
+  }
+
+  function replaceTextRanges(text, replacements) {
+    var sorted = (replacements || []).slice().sort(function(a, b) { return a.start - b.start; });
+    var result = '';
+    var cursor = 0;
+    sorted.forEach(function(replacement) {
+      if (replacement.start < cursor) return;
+      result += text.slice(cursor, replacement.start) + replacement.value;
+      cursor = replacement.end;
+    });
+    return result + text.slice(cursor);
+  }
+
   function sanitizeDisplayText(text) {
     if (!text) return text;
-    text = text.replace(/<!--\s*REFLECT\s*\{[\s\S]*?\}\}/gi, '');
-    text = text.replace(/<!--\s*REFLECT[\s\S]*$/gi, '');
-    text = text.replace(/<!--\s*(?:REFLECT|DIARY|MEMORY|STAR|LTM|LITTER)[\s\S]*?-->/gi, '');
-    // Strip [[XXX:...]] markers but KEEP [[FILE:...]] for resolveArtifactRefs
-    text = text.replace(/\[\[(?!FILE:)\w+:[\s\S]*?\]\]/g, '');
-    text = text.replace(/^(MESSAGE|LITTER|DIARY|EMAIL|TODO):\s*/gmi, '');
-    text = AppCore.escapeHtml(text);
-    return text;
+    var controls = parseResponseControls(String(text));
+    var cleaned = controls.displayText;
+    var displayScan = scanDisplayContexts(cleaned);
+    var displayOnly = controlMatches(findTopLevelControlSpans(cleaned, displayScan), 'bracket', /^\[\[(?:BUBBLE|REPLY:[^\[\]]+)\]\]$/i, function(raw) { return !hasNestedMarker(raw); });
+    cleaned = removeTextRanges(cleaned, displayOnly.map(function(found) { return { start: found.index, end: found.end }; }));
+    return AppCore.escapeHtml(cleaned);
   }
 
   function sanitizeProactiveMessage(content) {
     if (!content) return '';
-    return content
-      .replace(/\[\[\w+:[\s\S]*?\]\]/g, '')
-      .replace(/^(MESSAGE|LITTER|DIARY|EMAIL|TODO):\s*/gmi, '')
-      .trim();
+    var controls = parseResponseControls(String(content));
+    var cleaned = controls.displayText.trim();
+    var displayScan = scanDisplayContexts(cleaned);
+    cleaned = removeTextRanges(cleaned, controlMatches(findTopLevelControlSpans(cleaned, displayScan), 'bracket', /^\[\[(?:BUBBLE|REPLY:[^\[\]]+)\]\]$/i, function(raw) { return !hasNestedMarker(raw); }).map(function(found) {
+      return { start: found.index, end: found.end };
+    }));
+    return AppCore.escapeHtml(cleaned.trim());
   }
+
 
   // ═══════════════════════════════════════════
   //  Tool call panel rendering
@@ -1159,8 +1450,8 @@ var ChatModule = (function() {
       var bubbleTime = timeInfo && timeInfo.date !== todayIso ? timeInfo.date.slice(5) + ' ' + timeInfo.time : displayTime;
       if (m.role === 'system') {
         html += '<div class="chat-system-msg">' +
-          '<span class="chat-system-msg-text">' + m.text + '</span>' +
-          (displayTime ? '<span class="chat-system-msg-time">' + displayTime + '</span>' : '') +
+          '<span class="chat-system-msg-text">' + AppCore.escapeHtml(m.text || '') + '</span>' +
+          (displayTime ? '<span class="chat-system-msg-time">' + AppCore.escapeHtml(displayTime) + '</span>' : '') +
         '</div>';
         return;
       }
@@ -1191,21 +1482,29 @@ var ChatModule = (function() {
       // Plan B: extract artifact cards at render time (before escapeHtml)
       var displayText = m.text || '';
       var artifactCards = [];
+      var fileCards = [];
       try {
-        if (displayText.indexOf('<!--ARTIFACT_START:') >= 0 || displayText.indexOf('artifact-card-inline') >= 0) {
-          var art = AppCore.getModule('artifacts');
-          if (art && art.extractFromText) {
+        var art = AppCore.getModule && AppCore.getModule('artifacts');
+        if (art && (displayText.indexOf('<!--ARTIFACT_START:') >= 0 || displayText.indexOf('artifact-card-inline') >= 0) && art.extractFromText) {
             var artResult = art.extractFromText(displayText);
             displayText = artResult.text;
             artifactCards = artResult.cards;
+        }
+        if (art && displayText.indexOf('[[FILE:') >= 0 && art.resolveRefs) {
+          var fileResult = art.resolveRefs(displayText, { asPlaceholders: true });
+          if (fileResult && typeof fileResult === 'object') {
+            displayText = fileResult.text;
+            fileCards = fileResult.cards || [];
           }
         }
         displayText = sanitizeDisplayText(displayText);
-        // Restore artifact card HTML (safe, pre-built — bypassed escapeHtml via placeholders)
+        // Restore pre-built cards only after the raw text has been parsed and escaped.
         for (var ci = 0; ci < artifactCards.length; ci++) {
           displayText = displayText.replace(artifactCards[ci].placeholder, artifactCards[ci].cardHtml);
         }
-        displayText = resolveArtifactRefs(displayText);
+        for (var fi = 0; fi < fileCards.length; fi++) {
+          displayText = displayText.replace(fileCards[fi].placeholder, fileCards[fi].cardHtml);
+        }
       } catch (e) {
         // Per-message fault tolerance: a broken message must never abort the whole list.
         console.error('[render] 第', i, '条消息渲染失败，已降级为纯文本:', e && e.message, 'role=', m.role);
@@ -1511,89 +1810,235 @@ var ChatModule = (function() {
   // ═══════════════════════════════════════════
   //  Self-reflection (extracted from index.html)
   // ═══════════════════════════════════════════
-  function extractReflection(responseText) {
-    var match = responseText.match(/<!--\s*REFLECT\s*([\s\S]*?)\s*-->/i);
-    if (!match) {
-      var fbMatch = responseText.match(/<!--\s*REFLECT\s*\{([\s\S]*?)\}\}/i);
-      if (fbMatch) {
-        match = fbMatch;
-        match[1] = '{' + fbMatch[1] + '}';
-      }
-    }
-    if (!match) return { cleanText: responseText, reflection: null };
-    var inner = match[1].trim();
-    var cleanText = (responseText.slice(0, match.index) + responseText.slice(match.index + match[0].length)).trim();
-    if (inner.startsWith('{')) {
+  function isValidIntensity(value) {
+    return Number.isInteger(value) && value >= 1 && value <= 10;
+  }
+
+  function isValidReflection(value) {
+    return !!value && typeof value.ai_affect_label === 'string' && value.ai_affect_label.trim() &&
+      isValidIntensity(value.ai_affect_intensity) && typeof value.user_affect_label === 'string' && value.user_affect_label.trim() &&
+      isValidIntensity(value.user_affect_intensity) && typeof value.signal_source === 'string' && value.signal_source.trim();
+  }
+
+  function looksLikeJsonObject(text) {
+    return /^\{\s*(?:"(?:\\.|[^"])*"|[A-Za-z_$][\w$]*)\s*:/.test(text);
+  }
+
+  function unwrapLegacyPayload(text) {
+    return /^\{[\s\S]*\}$/.test(text) ? text.slice(1, -1).trim() : text;
+  }
+
+  function parseReflectionPayload(text) {
+    var inner = String(text || '').trim();
+    if (looksLikeJsonObject(inner)) {
       try {
-        var reflection = JSON.parse(inner);
-        if (reflection.ai_affect_label && reflection.user_affect_label) {
-          return { cleanText: cleanText, reflection: reflection };
-        }
-      } catch(e) {}
+        var parsed = JSON.parse(inner);
+        if (isValidReflection(parsed)) return parsed;
+      } catch (_) {}
+      return null;
     }
-    var compactRe = /^([^,]+),\s*(\d+)\s*,\s*([^,]+),\s*(\d+)\s*,\s*(.+)$/;
-    var cm = inner.match(compactRe);
-    if (cm) {
-      var aiLabel = cm[1].trim().replace(/^\{/, '');
-      var userLabel = cm[3].trim().replace(/^\{/, '');
-      return {
-        cleanText: cleanText,
-        reflection: {
-          ai_affect_label: aiLabel,
-          ai_affect_intensity: parseInt(cm[2]) || 5,
-          user_affect_label: userLabel,
-          user_affect_intensity: parseInt(cm[4]) || 5,
-          signal_source: cm[5].trim()
-        }
-      };
-    }
-    var fallback = parseReflectionFallback(inner);
-    if (fallback) return { cleanText: cleanText, reflection: fallback };
-    return { cleanText: responseText, reflection: null };
+    inner = unwrapLegacyPayload(inner);
+    var compact = inner.match(/^([^,]+),\s*(\d+)\s*,\s*([^,]+),\s*(\d+)\s*,\s*(.+)$/);
+    if (!compact) return null;
+    var reflection = {
+      ai_affect_label: compact[1].trim(),
+      ai_affect_intensity: Number(compact[2]),
+      user_affect_label: compact[3].trim(),
+      user_affect_intensity: Number(compact[4]),
+      signal_source: compact[5].trim()
+    };
+    return isValidReflection(reflection) ? reflection : null;
+  }
+
+  function markerInner(raw, markerName) {
+    var prefix = raw.match(new RegExp('^<!--\\s*' + markerName + '\\b', 'i'));
+    if (!prefix || !/-->\s*$/.test(raw)) return null;
+    return raw.slice(prefix[0].length, -3).trim();
+  }
+
+  function parseReflectionMarker(raw) {
+    var inner = markerInner(raw, 'REFLECT');
+    return inner === null ? null : parseReflectionPayload(inner);
   }
 
   function parseReflectionFallback(text) {
-    try {
-      var getInt = function(key) { var m = text.match(new RegExp('"' + key + '"\\s*:\\s*(\\d+)')); return m ? parseInt(m[1]) : 5; };
-      var getStr = function(key) { var m = text.match(new RegExp('"' + key + '"\\s*:\\s*"([^"]*)"')); return m ? m[1] : '平静在场'; };
-      return {
-        ai_affect_label: getStr('ai_affect_label'),
-        ai_affect_intensity: getInt('ai_affect_intensity'),
-        user_affect_label: getStr('user_affect_label'),
-        user_affect_intensity: getInt('user_affect_intensity'),
-        signal_source: getStr('signal_source')
-      };
-    } catch(e) { return null; }
+    return parseReflectionPayload(text);
   }
 
-  function extractMemoryMarker(text) {
-    if (!text) return null;
-    var jsonRe = /<!--\s*MEMORY\s*(\{[\s\S]*?\})\s*-->/;
-    var jm = text.match(jsonRe);
-    if (jm) {
+  function parseMemoryPayload(raw) {
+    var inner = markerInner(raw, 'MEMORY');
+    if (inner === null) return null;
+    if (looksLikeJsonObject(inner)) {
       try {
-        var parsed = JSON.parse(jm[1]);
-        if (parsed.summary) return { summary: parsed.summary.slice(0, 100), internalNote: (parsed.note || parsed.internalNote || '').slice(0, 200), keywords: (parsed.keywords || []).map(String).slice(0, 5) };
-      } catch(e) {}
+        var parsed = JSON.parse(inner);
+        if (typeof parsed.summary !== 'string' || !parsed.summary.trim()) return null;
+        if (parsed.note !== undefined && typeof parsed.note !== 'string') return null;
+        if (parsed.internalNote !== undefined && typeof parsed.internalNote !== 'string') return null;
+        if (parsed.keywords !== undefined && (!Array.isArray(parsed.keywords) || parsed.keywords.some(function(keyword) { return typeof keyword !== 'string'; }))) return null;
+        return {
+          summary: parsed.summary.slice(0, 100),
+          internalNote: (parsed.note || parsed.internalNote || '').slice(0, 200),
+          keywords: (parsed.keywords || []).map(String).slice(0, 5)
+        };
+      } catch (_) {}
+      return null;
     }
-    var pipeRe = /<!--\s*MEMORY\s*\{([^|}]*)\|([\s\S]*?)\}\s*-->/;
-    var pm = text.match(pipeRe);
-    if (!pm) return null;
+    var legacy = inner.match(/^\{([^|}]*)\|([\s\S]*?)\}$/);
+    if (!legacy || !legacy[1].trim() || !legacy[2].trim()) return null;
     console.warn('[memory] Legacy pipe-format MEMORY marker detected, consider updating prompt');
-    return { summary: pm[1].trim().slice(0, 100), internalNote: pm[2].trim().slice(0, 200) };
+    return { summary: legacy[1].trim().slice(0, 100), internalNote: legacy[2].trim().slice(0, 200) };
   }
 
-  function extractTodosFromResponse(text) {
-    if (!text) return [];
-    var re = /\[\[TODO:([^\]|]+)\|(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})?)\]\]/g;
-    var todos = [];
-    var match;
-    while ((match = re.exec(text)) !== null) {
-      var title = match[1].trim();
-      var deadline = (match[2] || '').trim();
-      if (title) todos.push({ title: title, deadline: deadline });
+  function parseTokenValue(found, keys) {
+    var result = {};
+    keys.forEach(function(key, index) { result[key] = (found.match[index + 1] || '').trim(); });
+    return result;
+  }
+
+  function hasNestedMarker(raw) {
+    return raw.slice(2, -2).indexOf('[[') >= 0;
+  }
+
+  function bracketSpanEnd(text, start) {
+    var depth = 0;
+    for (var i = start; i < text.length - 1; i++) {
+      var pair = text.slice(i, i + 2);
+      if (pair === '[[') {
+        depth++;
+        i++;
+      } else if (pair === ']]') {
+        var runEnd = i;
+        while (runEnd < text.length && text.charAt(runEnd) === ']') runEnd++;
+        if (depth === 1) return runEnd;
+        var closePairs = Math.floor((runEnd - i) / 2);
+        depth -= closePairs;
+        if (depth <= 0) return i + closePairs * 2;
+        i += closePairs * 2 - 1;
+      }
     }
-    return todos;
+    return text.length;
+  }
+
+  function findTopLevelControlSpans(text, scan) {
+    scan = scan || scanDisplayContexts(text);
+    return (scan.controlCandidates || []).map(function(candidate) {
+      var kind = candidate.kind;
+      if (kind === 'comment') {
+        if (/^DIARY:write/i.test(candidate.name)) kind = 'diaryWrite';
+        else if (/^DIARY:reply/i.test(candidate.name)) kind = 'diaryReply';
+        else if (/^LITTER/i.test(candidate.name)) kind = 'litter';
+        else kind = String(candidate.name || '').toLowerCase();
+      }
+      return {
+        kind: kind,
+        start: candidate.start,
+        end: candidate.end,
+        raw: candidate.raw,
+        incomplete: !!candidate.incomplete
+      };
+    });
+  }
+
+  function controlMatches(spans, kind, regex, parser) {
+    return spans.filter(function(span) { return span.kind === kind && !span.incomplete; }).map(function(span) {
+      var match = span.raw.match(regex);
+      if (!match) return null;
+      var value = parser ? parser(span.raw, match) : undefined;
+      if (parser && !value) return null;
+      var found = { match: match, raw: span.raw, index: span.start, end: span.end };
+      if (parser) found.value = value;
+      return found;
+    }).filter(Boolean);
+  }
+
+  function reflectionMatches(text, scan, spans) {
+    spans = spans || findTopLevelControlSpans(text, scan);
+    return controlMatches(spans, 'reflect', /^<!--[\s\S]*-->$/i, function(raw) { return parseReflectionMarker(raw); });
+  }
+
+  function extractReflection(responseText, precomputedScan) {
+    responseText = String(responseText || '');
+    var scan = precomputedScan || scanDisplayContexts(responseText);
+    var matches = reflectionMatches(responseText, scan);
+    if (matches.length === 0) return { cleanText: responseText, reflection: null };
+    var first = matches[0];
+    return {
+      cleanText: removeTextRanges(responseText, [{ start: first.index, end: first.end }]).trim(),
+      reflection: first.value
+    };
+  }
+
+  function memoryMatches(text, scan, spans) {
+    spans = spans || findTopLevelControlSpans(text, scan);
+    return controlMatches(spans, 'memory', /^<!--[\s\S]*-->$/i, function(raw) { return parseMemoryPayload(raw); });
+  }
+
+  function extractMemoryMarker(text, precomputedScan) {
+    if (!text) return null;
+    var value = String(text);
+    var scan = precomputedScan || scanDisplayContexts(value);
+    var matches = memoryMatches(value, scan);
+    return matches.length ? matches[0].value : null;
+  }
+
+  var TODO_RE = /\[\[TODO:([^\[\]|]+)\|(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})?)\]\]/gi;
+  function todoMatches(text, scan, spans) {
+    spans = spans || findTopLevelControlSpans(text, scan);
+    return controlMatches(spans, 'bracket', /^\[\[TODO:([^\[\]|]+)\|(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})?)\]\]$/i, function(raw, match) {
+      if (hasNestedMarker(raw) || !match[1].trim()) return null;
+      return { title: match[1].trim(), deadline: match[2].trim() };
+    });
+  }
+
+  function extractTodosFromResponse(text, precomputedScan) {
+    if (!text) return [];
+    var value = String(text);
+    var scan = precomputedScan || scanDisplayContexts(value);
+    return todoMatches(value, scan).map(function(found) { return found.value; });
+  }
+
+  function parseResponseControls(text) {
+    text = String(text || '');
+    var scan = scanDisplayContexts(text);
+    var spans = findTopLevelControlSpans(text, scan);
+    var removals = [];
+    function collect(matches) {
+      (matches || []).forEach(function(found) { removals.push({ start: found.index, end: found.end }); });
+      return matches || [];
+    }
+    var reflection = collect(reflectionMatches(text, scan, spans));
+    var memories = collect(memoryMatches(text, scan, spans));
+    var search = collect(controlMatches(spans, 'bracket', /^\[\[SEARCH:([^\[\]]+)\]\]$/i, function(raw) { return !hasNestedMarker(raw); }));
+    var diaryStructured = collect(controlMatches(spans, 'bracket', /^\[\[DIARY:([^\[\]|]*)\|([^\[\]|]*)\|([\s\S]*?)\]\]$/i, function(raw) { return !hasNestedMarker(raw); }));
+    var diaryWrite = collect(controlMatches(spans, 'diaryWrite', /^<!--[\s\S]*?-->([\s\S]*?)<!--\s*\/DIARY\s*-->$/i));
+    var diaryReply = collect(controlMatches(spans, 'diaryReply', /^<!--[\s\S]*?-->([\s\S]*?)<!--\s*\/DIARY\s*-->$/i));
+    var litter = collect(controlMatches(spans, 'litter', /^<!--\s*LITTER(?::([^>]*?))?\s*-->[\s\S]*?<!--\s*\/LITTER\s*-->$/i));
+    var core = collect(controlMatches(spans, 'bracket', /^\[\[CORE_OVERVIEW:([\s\S]*?)\]\]$/i, function(raw) { return !hasNestedMarker(raw); }));
+    var todos = collect(todoMatches(text, scan, spans));
+    var email = collect(controlMatches(spans, 'bracket', /^\[\[EMAIL:([^\[\]|]+)(?:\|([^\[\]]*?))?\]\]$/i, function(raw) { return !hasNestedMarker(raw); }));
+    var poke = collect(controlMatches(spans, 'bracket', /^\[\[POKE(?:\:([^\[\]]*))?\]\]$/i));
+    var status = collect(controlMatches(spans, 'bracket', /^\[\[STATUS:([^\[\]]+)\]\]$/i));
+    var displayMarkers = collect(controlMatches(spans, 'bracket', /^\[\[(?:MESSAGE|STAR|LTM):[^\[\]]+\]\]$/i, function(raw) { return !hasNestedMarker(raw); }));
+    var linePrefixes = collect(controlMatches(spans, 'linePrefix', /^(?:MESSAGE|LITTER|DIARY|EMAIL|TODO):[ \t]*/i));
+    return {
+      source: text,
+      scan: scan,
+      reflection: reflection.length ? reflection[0] : null,
+      memories: memories,
+      search: search.length ? search[0] : null,
+      diaryStructured: diaryStructured.length ? diaryStructured[0] : null,
+      diaryWrite: diaryWrite.length ? diaryWrite[0] : null,
+      diaryReply: diaryReply.length ? diaryReply[0] : null,
+      litter: litter.length ? litter[0] : null,
+      core: core.length ? core[0] : null,
+      todos: todos,
+      email: email.length ? email[0] : null,
+      poke: poke.length ? poke[0] : null,
+      status: status.length ? status[0] : null,
+      displayText: removeTextRanges(text, removals).trim(),
+      controlRanges: spans.map(function(span) { return { start: span.start, end: span.end }; }),
+      markerRanges: spans.map(function(span) { return { start: span.start, end: span.end }; })
+    };
   }
 
   function processReflection(reflection, userMsg, aiResponse, chat, owner) {
@@ -1692,10 +2137,10 @@ var ChatModule = (function() {
       if (!isCurrent()) return false;
       didWork = true;
       var raw = String(message.text || '');
-      var reflectionResult = extractReflection(raw);
-      var display = reflectionResult.cleanText || raw;
-      if (reflectionResult.reflection) {
-        var reflection = reflectionResult.reflection;
+      var controls = parseResponseControls(raw);
+      var display = controls.displayText || raw;
+      if (controls.reflection) {
+        var reflection = controls.reflection.value;
         runAction('reflection:' + message.id, function() {
           if (!store.memorySystem) store.memorySystem = { reflections: [], reflectionMax: 50, affectGraph: { edges: {} } };
           if (!Array.isArray(store.memorySystem.reflections)) store.memorySystem.reflections = [];
@@ -1711,16 +2156,14 @@ var ChatModule = (function() {
           });
           store.memorySystem.reflections.splice(store.memorySystem.reflectionMax || 50);
           updateAffectGraph(reflection.ai_affect_label, reflection.user_affect_label);
-          var memMarker = extractMemoryMarker(raw);
+          var memMarker = controls.memories.length ? controls.memories[0].value : null;
           if (memMarker && (reflection.ai_affect_intensity >= 7 || reflection.user_affect_intensity >= 7) && typeof MemoryModule !== 'undefined' && MemoryModule.createAEMFromMarkers) {
             MemoryModule.createAEMFromMarkers(reflection, userMessage, display, chat, memMarker, { projectId: options.projectId, chatId: options.chatId });
           }
           if (typeof updateDesireDrives === 'function' && AppCore.getStore().activeProject === options.projectId) updateDesireDrives(reflection);
         });
       }
-      display = display.replace(/\[\[SEARCH:[^\]]+\]\]/gi, '').trim();
-
-      var diaryStructured = display.match(/\[\[DIARY:([^\]|]*)\|([^\]|]*)\|([\s\S]*?)\]\]/i);
+      var diaryStructured = controls.diaryStructured && controls.diaryStructured.match;
       if (diaryStructured && diaryStructured[3].trim()) {
         runAction('diary:' + message.id + ':' + diaryStructured[0], function() {
           var diaryNow = new Date();
@@ -1739,31 +2182,29 @@ var ChatModule = (function() {
           if (diaryModule && diaryModule.addDelivery) diaryModule.addDelivery(diaryEntry.id, options.projectId, options.chatId, 'visibility');
           if (diaryModule && diaryModule.syncEntry) diaryModule.syncEntry(diaryEntry);
         });
-        display = display.replace(diaryStructured[0], '').trim();
       }
-      display = display.replace(/<!--\s*\/?DIARY:?\w*\s*-->[\s\S]*?<!--\s*\/DIARY\s*-->/gi, '').trim();
 
-      var litterMatch = display.match(/<!--\s*LITTER(?::([^>]*?))?\s*-->([\s\S]*?)<!--\s*\/LITTER\s*-->/i);
+      var litterMatch = controls.litter && controls.litter.match;
       if (litterMatch) {
         runAction('litter:' + message.id + ':' + litterMatch[0], function() {
           var litterModule = AppCore.getModule('litterbox');
           if (!litterModule || !litterModule.ingestFromMainChat) return false;
-          litterModule.ingestFromMainChat(litterMatch[2].trim(), (litterMatch[1] || '').trim(), chat, { projectId: options.projectId, chatId: options.chatId });
+          var litterContent = extractOpaqueBlockBody(litterMatch[0], 'LITTER');
+          if (litterContent !== null) litterContent = litterContent.trim();
+          litterModule.ingestFromMainChat(litterContent, (litterMatch[1] || '').trim(), chat, { projectId: options.projectId, chatId: options.chatId });
         });
-        display = display.replace(litterMatch[0], '').trim();
       }
 
-      var core = display.match(/\[\[CORE_OVERVIEW:([\s\S]*?)\]\]/i);
+      var core = controls.core && controls.core.match;
       if (core) {
         runAction('core:' + message.id + ':' + core[0], function() {
           var memoryModule = AppCore.getModule('memory');
           if (!memoryModule || !memoryModule.setCoreOverviewLocal) return false;
           memoryModule.setCoreOverviewLocal(core[1].trim().slice(0, 500), project.aiName || 'warmbuddy', options.projectId);
         });
-        display = display.replace(core[0], '').trim();
       }
 
-      var todos = extractTodosFromResponse(display);
+      var todos = controls.todos.map(function(found) { return found.value; });
       if (todos.length) {
         for (var t = 0; t < Math.min(todos.length, 2); t++) {
           (function(todo, todoIndex) {
@@ -1774,13 +2215,11 @@ var ChatModule = (function() {
             });
           })(todos[t], t);
         }
-        display = display.replace(/\[\[TODO:[^\]]+\]\]/g, '').trim();
         var syncModule = AppCore.getModule('sync');
         if (syncModule && syncModule.syncTodosToBackend) syncModule.syncTodosToBackend(options.projectId);
       }
-      display = display.replace(/<!--\s*MEMORY\s*\{[\s\S]*?\}\s*-->/gi, '').trim();
 
-      var emailMatch = display.match(/\[\[EMAIL:([^\]|]+)(?:\|([\s\S]*?))?\]\]/i);
+      var emailMatch = controls.email && controls.email.match;
       if (emailMatch) {
         var emailKey = 'email:' + message.id + ':' + emailMatch[0];
         if (isCurrent() && !actionKeys[emailKey]) {
@@ -1805,23 +2244,20 @@ var ChatModule = (function() {
           if (emailStatus === 'succeeded') didAction = true;
           else if (typeof UIModule !== 'undefined' && UIModule.toast) UIModule.toast(emailStatus === 'not_executed' ? 'Codex 邮件动作未执行。' : 'Codex 邮件动作未确认成功。');
         }
-        display = display.replace(emailMatch[0], '').trim();
       }
 
-      var poke = display.match(/\[\[POKE(?:\:[^\]]*)?\]\]/i);
+      var poke = controls.poke && controls.poke.match;
       if (poke) {
         if (runAction('poke:' + message.id + ':' + poke[0], function() {
           chat.messages.push({ id: AppCore.generateMsgId(), role: 'system', contentType: 'poke_notification', text: '暖伴戳了戳 mays。', _codexTurnId: options.turnId, _codexTurnStatus: 'completed' });
-        })) display = display.replace(poke[0], '').trim();
-        else display = display.replace(poke[0], '').trim();
+        })) {}
       }
-      var status = display.match(/\[\[STATUS:([^\]]+)\]\]/i);
+      var status = controls.status && controls.status.match;
       if (status) {
         runAction('status:' + message.id + ':' + status[0], function() {
           project._aiStatus = status[1].trim().slice(0, 15);
           project._aiStatusChanged = true;
         });
-        display = display.replace(status[0], '').trim();
       }
       var textChanged = message.text !== display;
       message.text = display;
@@ -2369,6 +2805,10 @@ var ChatModule = (function() {
     if (!text || !text.trim()) return [];
 
     var source = text.trim();
+    var sourceScan = scanDisplayContexts(source);
+    var sourceControlRanges = findTopLevelControlSpans(source, sourceScan).map(function(span) {
+      return { start: span.start, end: span.end };
+    });
     var sentences = [];
     var start = 0;
 
@@ -2379,6 +2819,11 @@ var ChatModule = (function() {
 
     for (var i = 0; i < source.length;) {
       var ch = source.charAt(i);
+
+      if (rangeOverlapsProtected(i, i + 1, sourceScan.protectedRanges) || rangeOverlapsProtected(i, i + 1, sourceControlRanges)) {
+        i++;
+        continue;
+      }
 
       // A plain newline is soft whitespace. It only creates a boundary when
       // the following line starts a new list item.
@@ -2449,20 +2894,30 @@ var ChatModule = (function() {
     }
   }
 
-  function parseAIBubbles(rawText) {
+  function parseAIBubbles(rawText, precomputedScan) {
     if (!rawText) return [];
-    var parts = rawText.split(/\[\[BUBBLE\]\]/i);
+    var scan = precomputedScan && precomputedScan.source === rawText ? precomputedScan : scanDisplayContexts(rawText);
+    var separators = controlMatches(findTopLevelControlSpans(rawText, scan), 'bracket', /^\[\[BUBBLE\]\]$/i);
+    var parts = [];
+    var cursor = 0;
+    separators.forEach(function(separator) {
+      parts.push(rawText.slice(cursor, separator.index));
+      cursor = separator.end;
+    });
+    parts.push(rawText.slice(cursor));
     var bubbles = [];
     for (var i = 0; i < parts.length; i++) {
       var text = parts[i].trim();
       if (!text) continue;
       var replyTo = null;
-      var replyMatch = text.match(/^\[\[REPLY:([^\]]+)\]\]/);
-      if (replyMatch) {
-        replyTo = replyMatch[1].trim();
-        text = text.slice(replyMatch[0].length).trim();
+      var replyScan = scanDisplayContexts(text);
+      var replyMatches = controlMatches(findTopLevelControlSpans(text, replyScan), 'bracket', /^\[\[REPLY:([^\[\]]+)\]\]$/i);
+      if (replyMatches.length) {
+        replyTo = replyMatches[0].match[1].trim();
       }
-      text = text.replace(/\[\[REPLY:[^\]]+\]\]/g, '').trim();
+      text = removeTextRanges(text, controlMatches(findTopLevelControlSpans(text, replyScan), 'bracket', /^\[\[REPLY:([^\[\]]+)\]\]$/i).map(function(found) {
+        return { start: found.index, end: found.end };
+      })).trim();
       if (text) bubbles.push({ text: text, replyTo: replyTo });
     }
     return bubbles;
@@ -2763,11 +3218,12 @@ var ChatModule = (function() {
     }
 
     // ── Web Search: two-pass mechanism ──
-    var searchMarker = fullResponse.match(/\[\[SEARCH:(.+?)\]\]/);
+    var searchControls = parseResponseControls(fullResponse);
+    var searchMarker = searchControls.search;
     if (searchMarker && routeChatSettings.webSearch) {
-      var searchQuery = searchMarker[1].trim();
+      var searchQuery = searchMarker.match[1].trim();
       if (searchQuery) {
-        fullResponse = fullResponse.replace(/\[\[SEARCH:.+?\]\]/, '').trim();
+        fullResponse = removeTextRanges(fullResponse, [{ start: searchMarker.index, end: searchMarker.end }]).trim();
         if (typingArea && isOwnerCurrent(owner)) typingArea.innerHTML = '<div class="typing-indicator">正在搜索: ' + AppCore.escapeHtml(searchQuery) + '...</div>';
 
         try {
@@ -2868,28 +3324,25 @@ var ChatModule = (function() {
 
     if (typingArea && isOwnerCurrent(owner)) typingArea.innerHTML = '';
 
-    var reflectResult = extractReflection(fullResponse);
+    var responseControls = parseResponseControls(fullResponse);
+    var reflectResult = {
+      cleanText: responseControls.displayText || fullResponse,
+      reflection: responseControls.reflection ? responseControls.reflection.value : null
+    };
     if (reflectResult.reflection) {
-      processReflection(reflectResult.reflection, userText, reflectResult.cleanText, chat, owner);
+      processReflection(reflectResult.reflection, userText, fullResponse, chat, owner);
     }
-    var displayResponse = reflectResult.cleanText || fullResponse;
+    var displayResponse = responseControls.displayText || fullResponse;
     var diaryWritten = false;
     var proj = routeProject;
     var winName = (proj && chat) ? proj.name + ' / ' + chat.name : '';
 
-    function extractMarker(text, action) {
-      var re = new RegExp('<!--\\s*DIARY:' + action + '\\s*-->([\\s\\S]*?)<!--\\s*\\/DIARY\\s*-->', 'i');
-      return text.match(re);
-    }
-
-    var diaryStructured = displayResponse.match(/\[\[DIARY:([^\]|]*)\|([^\]|]*)\|([\s\S]*?)\]\]/i);
-    var writeMatch = extractMarker(displayResponse, 'write');
+    var diaryStructured = responseControls.diaryStructured && responseControls.diaryStructured.match;
+    var writeMatch = responseControls.diaryWrite && responseControls.diaryWrite.match;
     if (diaryStructured || writeMatch) {
       var diaryTitle1 = diaryStructured ? diaryStructured[1].trim().slice(0, 15) : '';
       var diaryMood1 = diaryStructured ? diaryStructured[2].trim() : 'calm';
       var diaryContent1 = diaryStructured ? diaryStructured[3].trim() : writeMatch[1].trim();
-      var diaryMarker = diaryStructured ? diaryStructured[0] : writeMatch[0];
-      displayResponse = displayResponse.replace(diaryMarker, '');
       if (diaryContent1) {
         var now4 = new Date();
         var diaryEntry = {
@@ -2907,10 +3360,10 @@ var ChatModule = (function() {
       }
     }
 
-    var replyMatch = extractMarker(displayResponse, 'reply');
+    var replyMatch = responseControls.diaryReply && responseControls.diaryReply.match;
     if (replyMatch) {
-      var replyContent = replyMatch[1].trim();
-      displayResponse = displayResponse.replace(replyMatch[0], '');
+      var replyContent = extractOpaqueBlockBody(replyMatch[0], 'DIARY');
+      if (replyContent !== null) replyContent = replyContent.trim();
       if (replyContent) {
         var userEntries = store.diaries.filter(function(d) { return d.author === 'user'; });
         if (userEntries.length > 0) {
@@ -2928,16 +3381,14 @@ var ChatModule = (function() {
       }
     }
 
-    displayResponse = displayResponse.replace(/<!--\s*\/?DIARY:\w*\s*-->[\s\S]*?<!--\s*\/DIARY\s*-->/gi, '');
-    displayResponse = displayResponse.replace(/<!--\s*\/?DIARY:?\w*\s*-->/gi, '');
     displayResponse = displayResponse.trim();
 
     // ── 猫砂盆主聊天写入路径（AI 主动输出 <!--LITTER:type-->...<!--/LITTER-->）──
-    var litterMatch = displayResponse.match(/<!--\s*LITTER(?::([^>]*?))?\s*-->([\s\S]*?)<!--\s*\/LITTER\s*-->/i);
+    var litterMatch = responseControls.litter && responseControls.litter.match;
     if (litterMatch) {
       var litterType = (litterMatch[1] || '').trim();
-      var litterContent = (litterMatch[2] || '').trim();
-      displayResponse = displayResponse.replace(litterMatch[0], '').trim();
+      var litterContent = extractOpaqueBlockBody(litterMatch[0], 'LITTER');
+      if (litterContent !== null) litterContent = litterContent.trim();
       var litterMod = AppCore.getModule('litterbox');
       if (litterMod && litterMod.ingestFromMainChat) {
         litterMod.ingestFromMainChat(litterContent, litterType, chat);
@@ -2945,15 +3396,14 @@ var ChatModule = (function() {
     }
 
     // ── [[CORE_OVERVIEW:...]] marker ──
-    var coreOverviewMatch = displayResponse.match(/\[\[CORE_OVERVIEW:([\s\S]*?)\]\]/);
+    var coreOverviewMatch = responseControls.core && responseControls.core.match;
     if (coreOverviewMatch) {
       var overviewContent = coreOverviewMatch[1].trim().slice(0, 500);
-      displayResponse = displayResponse.replace(coreOverviewMatch[0], '').trim();
       saveCoreOverviewForOwner(overviewContent, owner);
       chat.messages.push(createChatMessage({ role: 'system', contentType: 'core_overview_update', text: '核心概述已更新', id: AppCore.generateMsgId() }, bubbleAt));
     }
 
-    var extractedTodos = extractTodosFromResponse(displayResponse);
+    var extractedTodos = responseControls.todos.map(function(found) { return found.value; });
     if (extractedTodos.length > 0) {
       var hasNewTodo = false;
       for (var ti = 0; ti < extractedTodos.length; ti++) {
@@ -2975,20 +3425,19 @@ var ChatModule = (function() {
         AppCore.saveStore();
         SyncModule.syncTodosToBackend();
       }
-      displayResponse = displayResponse.replace(/\[\[TODO:[^\]]+\]\]/g, '').trim();
     }
-    displayResponse = displayResponse.replace(/<!--\s*MEMORY\s*\{[\s\S]*?\}\s*-->/gi, '').trim();
 
-    var emailData = extractEmailFromResponse(displayResponse);
+    var emailData = responseControls.email ? {
+      subject: responseControls.email.match[1].trim(),
+      body: (responseControls.email.match[2] || '').trim()
+    } : null;
     if (emailData) {
-      displayResponse = displayResponse.replace(/\[\[EMAIL:[^\]]+\]\]/, '').trim();
       var subject = emailData.subject || '无主题';
       handleEmailSend(chat, subject, emailData.body);
     }
 
-    var pokeMatch = displayResponse.match(/\[\[POKE(?:\:[^\]]*)?\]\]/i);
+    var pokeMatch = responseControls.poke && responseControls.poke.match;
     if (pokeMatch) {
-      displayResponse = displayResponse.replace(pokeMatch[0], '').trim();
       var aiName = (proj && proj.aiName) ? proj.aiName : (store.aiName || 'warmbuddy');
       var userStatus = (proj && proj._userStatus) ? proj._userStatus : '';
       var pokeText = aiName + ' 戳了戳 mays，' + (userStatus ? '她' + userStatus : '她什么也没发生。');
@@ -3005,10 +3454,9 @@ var ChatModule = (function() {
       }
     }
 
-    var statusMatch = displayResponse.match(/\[\[STATUS:([^\]]+)\]\]/i);
+    var statusMatch = responseControls.status && responseControls.status.match;
     if (statusMatch) {
       var newStatus = (statusMatch[1] || '').trim().substring(0, 15);
-      displayResponse = displayResponse.replace(/\[\[STATUS:[^\]]+\]\]/, '').trim();
       if (proj && newStatus) {
         proj._aiStatus = newStatus;
         proj._aiStatusChanged = true;
@@ -3037,8 +3485,9 @@ var ChatModule = (function() {
     }
 
     var cleanText = displayResponse || '（对方沉默了……也许在思考什么。）';
-    var hasBubbleMarker = /\[\[BUBBLE\]\]/i.test(cleanText);
-    var parsedBubbles = parseAIBubbles(cleanText);
+    var cleanScan = scanDisplayContexts(cleanText);
+    var hasBubbleMarker = controlMatches(findTopLevelControlSpans(cleanText, cleanScan), 'bracket', /^\[\[BUBBLE\]\]$/i).length > 0;
+    var parsedBubbles = parseAIBubbles(cleanText, cleanScan);
 
     if (hasBubbleMarker && parsedBubbles.length > 0) {
       await displayAIBubbles(parsedBubbles, chat, bubbleAt, owner);
@@ -3657,6 +4106,8 @@ var ChatModule = (function() {
     invalidateDynamicContext: invalidateDynamicContext,
 
     // Self-reflection
+    scanDisplayContexts: scanDisplayContexts,
+    parseResponseControls: parseResponseControls,
     extractReflection: extractReflection,
     parseReflectionFallback: parseReflectionFallback,
     extractMemoryMarker: extractMemoryMarker,

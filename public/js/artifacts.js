@@ -146,22 +146,33 @@ var ArtifactsModule = (function() {
   //  sanitizeDisplayText / escapeHtml, then replaced with card HTML afterwards.
   // ═══════════════════════════════════════════
 
+  function sharedContextScan(text) {
+    if (typeof ChatModule === 'undefined' || !ChatModule.scanDisplayContexts) {
+      console.warn('[artifacts] shared display scanner unavailable; leaving artifact text unchanged');
+      return null;
+    }
+    return ChatModule.scanDisplayContexts(text);
+  }
+
   function extractFromText(text) {
     var cardMap = [];
     var chat = AppCore.getActiveChatObj();
     if (!chat) return { text: text, cards: [] };
     if (!chat.artifacts) chat.artifacts = [];
 
-    var regex = /<!--ARTIFACT_START:(html|file):(.*?)-->([\s\S]*?)<!--ARTIFACT_END-->/g;
+    var scan = sharedContextScan(String(text || ''));
+    if (!scan) return { text: text, cards: [] };
 
     // First pass: find-or-create artifacts
     var matches = [];
-    var match;
     var savedNew = false;
-    while ((match = regex.exec(text)) !== null) {
-      var type = match[1];
-      var name = match[2].trim();
-      var content = match[3].trim();
+    scan.artifactRanges.forEach(function(range) {
+      var marker = text.slice(range.start, range.end);
+      var header = marker.match(/^<!--\s*ARTIFACT_START:(html|file):([\s\S]*?)-->/i);
+      if (!header) return;
+      var type = header[1].toLowerCase();
+      var name = header[2].trim();
+      var content = marker.slice(header[0].length, -'<!--ARTIFACT_END-->'.length).trim();
       // Try to find existing artifact by matching content (idempotent)
       var existing = chat.artifacts.find(function(a) {
         return a.type === type && a.name === name && a.content.trim() === content;
@@ -183,17 +194,19 @@ var ArtifactsModule = (function() {
         matches.push(artifact);
         savedNew = true;
       }
-    }
+    });
 
     // Second pass: replace markers with placeholders
     var idx = 0;
-    var cleanedText = text.replace(regex, function() {
+    var replacements = [];
+    scan.artifactRanges.forEach(function(range) {
       var art = matches[idx++];
       if (!art) return '';
       var placeholder = '◙ART_' + (cardMap.length) + '◙';
       cardMap.push({ placeholder: placeholder, cardHtml: buildCardHtml(art) });
-      return placeholder;
+      replacements.push({ start: range.start, end: range.end, value: placeholder });
     });
+    var cleanedText = replaceRanges(text, replacements);
 
     // Third pass: normalize baked legacy cards (old `<div class="artifact-card-inline" onclick=...>` blocks).
     // The srcdoc attribute holds the raw HTML with all quotes escaped as `&quot;`,
@@ -217,32 +230,66 @@ var ArtifactsModule = (function() {
   // ═══════════════════════════════════════════
 
   function isGeneratingArtifact(text) {
-    var starts = (text.match(/<!--ARTIFACT_START:/g) || []).length;
-    var ends = (text.match(/<!--ARTIFACT_END-->/g) || []).length;
-    return starts > ends;
+    var scan = sharedContextScan(String(text || ''));
+    return !!scan && scan.incompleteArtifactRanges.length > 0;
   }
 
   // ═══════════════════════════════════════════
   //  Public: resolve [[FILE:xxx]] refs in text
   // ═══════════════════════════════════════════
 
-  function resolveRefs(text) {
+  function resolveRefs(text, options) {
     if (!text) return text;
+    options = options || {};
     var chat = AppCore.getActiveChatObj();
     var artifacts = chat ? (chat.artifacts || []) : [];
-    if (artifacts.length === 0) return text;
-    return text.replace(/\[\[FILE:([^\]]+)\]\]/g, function(fullMatch, artId) {
+    if (artifacts.length === 0) return options.asPlaceholders ? { text: text, cards: [] } : text;
+    var scan = sharedContextScan(String(text));
+    if (!scan) return options.asPlaceholders ? { text: text, cards: [] } : text;
+    var refs = [];
+    var fileCards = [];
+    var refRe = /\[\[FILE:([^\[\]]+)\]\]/gi;
+    var match;
+    while ((match = refRe.exec(scan.maskedText)) !== null) {
+      var start = match.index;
+      var end = start + match[0].length;
+      if (scan.protectedRanges.some(function(range) { return start < range.end && end > range.start; })) continue;
+      refs.push({ start: start, end: end, artId: match[1] });
+    }
+    var resolvedText = replaceRanges(text, refs.map(function(ref) {
+      var artId = ref.artId;
       var art = artifacts.find(function(a) { return a.id === artId; });
-      if (!art) return fullMatch;
+      if (!art) return { start: ref.start, end: ref.end, value: text.slice(ref.start, ref.end) };
+      var cardHtml;
       if (art.mimeType && art.mimeType.startsWith('image/')) {
-        return '<div class="artifact-msg-image" data-action="openArtifactById" data-args="' + art.id + '"><img src="' + art.content + '" style="max-width:200px;max-height:200px;border-radius:8px;cursor:pointer;" title="' + AppCore.escapeHtml(art.name) + '"><div style="font-size:10px;color:var(--text-lighter);margin-top:2px;">🖼 ' + AppCore.escapeHtml(art.name) + '</div></div>';
+        cardHtml = '<div class="artifact-msg-image" data-action="openArtifactById" data-args="' + art.id + '"><img src="' + art.content + '" style="max-width:200px;max-height:200px;border-radius:8px;cursor:pointer;" title="' + AppCore.escapeHtml(art.name) + '"><div style="font-size:10px;color:var(--text-lighter);margin-top:2px;">🖼 ' + AppCore.escapeHtml(art.name) + '</div></div>';
+      } else {
+        cardHtml = '<div class="artifact-msg-file" data-action="openArtifactById" data-args="' + art.id + '" style="display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border:1px solid var(--border);border-radius:8px;cursor:pointer;background:var(--bg);margin:4px 0;">' +
+          '<span style="font-size:18px;">📎</span>' +
+          '<span style="font-size:11px;color:var(--text);">' + AppCore.escapeHtml(art.name) + '</span>' +
+          '<span style="font-size:9px;color:var(--text-lighter);">' + (art.size > 1024 ? (art.size / 1024).toFixed(1) + 'KB' : art.size + 'B') + '</span>' +
+          '</div>';
       }
-      return '<div class="artifact-msg-file" data-action="openArtifactById" data-args="' + art.id + '" style="display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border:1px solid var(--border);border-radius:8px;cursor:pointer;background:var(--bg);margin:4px 0;">' +
-        '<span style="font-size:18px;">📎</span>' +
-        '<span style="font-size:11px;color:var(--text);">' + AppCore.escapeHtml(art.name) + '</span>' +
-        '<span style="font-size:9px;color:var(--text-lighter);">' + (art.size > 1024 ? (art.size / 1024).toFixed(1) + 'KB' : art.size + 'B') + '</span>' +
-        '</div>';
+      if (options.asPlaceholders) {
+        var placeholder = '◙FILE_' + fileCards.length + '◙';
+        fileCards.push({ placeholder: placeholder, cardHtml: cardHtml });
+        return { start: ref.start, end: ref.end, value: placeholder };
+      }
+      return { start: ref.start, end: ref.end, value: cardHtml };
+    }));
+    return options.asPlaceholders ? { text: resolvedText, cards: fileCards } : resolvedText;
+  }
+
+  function replaceRanges(text, replacements) {
+    var sorted = (replacements || []).slice().sort(function(a, b) { return a.start - b.start; });
+    var result = '';
+    var cursor = 0;
+    sorted.forEach(function(replacement) {
+      if (replacement.start < cursor) return;
+      result += text.slice(cursor, replacement.start) + replacement.value;
+      cursor = replacement.end;
     });
+    return result + text.slice(cursor);
   }
 
   // ═══════════════════════════════════════════
