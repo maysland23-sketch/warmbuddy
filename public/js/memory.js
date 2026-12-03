@@ -21,9 +21,37 @@
   // ── Internal state ──
   var _cache = {};          // { [projectId]: { aems[], usms[], dlbs[], derivedPatterns, personalityProfiles, reflections[], affectGraph, evictedMessages[], deriveTriggers, lastMaintenance, coreOverview, _loaded } }
   var _dirty = {};          // { [projectId]: bool }
+  var _mutationRevision = {}; // { [projectId]: number }
+  var _memoryRevision = {}; // { [projectId]: { [memoryId]: number } }
+  var _readGeneration = {}; // { [projectId]: number }; invalidates in-flight reads
+  var _pendingSync = {};    // { [projectId]: { revision, all, ids: { [memoryId]: number } } }
+  var _projectWriteChains = {}; // one ordered write lane per project
+  var _deleteIntents = {};  // { [projectId]: { [memoryId]: token } }
   var _syncTimers = {};     // { [projectId]: timeoutId }
   var _bm25 = {};           // { [projectId]: { _dirty, _lastBuild, _docCount, index } }
   var _labelCatalog = null; // { primaryLabel: [secondaryLabel, ...] }, cached from /api/labels
+  var LOCAL_UPDATE_FIELDS = [
+    'content', 'summary', 'type', 'starred', 'metadata',
+    'primaryLabel', 'secondaryLabel', 'semanticKeywords', 'emotionalLabels',
+    'userNote', 'decayFactor', 'relatedMemoryIds', 'aiSelfEval',
+    'userStateAtTime', 'rawDialogue', 'context', 'triggerSource', 'semanticKey'
+  ];
+  var SYNC_BATCH_SIZE = 500;
+  var CLOUD_CONTENT_SOURCE = 'cloud_column';
+  var SYNC_BOOKKEEPING_FIELDS = {
+    // Explicit row fields copied into a client memory by mergeFromSupabase.
+    // Source metadata such as createdAt/updatedAt remains meaningful.
+    id: true,
+    type: true,
+    starred: true,
+    _syncedAt: true,
+    _syncVersion: true,
+    _cloudUpdatedAt: true,
+    _cloudVersion: true,
+    _contentSource: true,
+    created_at: true,
+    updated_at: true
+  };
 
   // ═══════════════════════════════════════════
   //  Public API
@@ -42,11 +70,12 @@
     load: async function(projectId) {
       if (!projectId) throw new Error('projectId required');
       ensureCacheEntry(projectId);
+      var readGeneration = _readGeneration[projectId];
 
       // 1. Try localforage cache (fast)
       try {
         var cached = await localforage.getItem(CACHE_KEY_PREFIX + projectId);
-        if (cached && cached._version) {
+        if (readGeneration === _readGeneration[projectId] && cached && cached._version) {
           _cache[projectId].aems = cached.aems || [];
           _cache[projectId].usms = cached.usms || [];
           _cache[projectId].dlbs = cached.dlbs || [];
@@ -59,6 +88,10 @@
           _cache[projectId].lastMaintenance = cached.lastMaintenance || '';
           _cache[projectId].coreOverview = cached.coreOverview || null;
           _cache[projectId]._labelMigrationDone = cached._labelMigrationDone || false;
+          _memoryRevision[projectId] = cached._memoryRevision || {};
+          _pendingSync[projectId] = normalizePendingSync(cached._pendingSync, cached._mutationRevision || 0);
+          _mutationRevision[projectId] = cached._mutationRevision || _pendingSync[projectId].revision || 0;
+          _dirty[projectId] = hasPendingSync(projectId);
           _cache[projectId]._loaded = true;
         }
       } catch (e) { /* cache miss, continue to Supabase */ }
@@ -68,7 +101,7 @@
         var resp = await fetch(BACKEND + '/api/memories/' + encodeURIComponent(projectId));
         if (resp.ok) {
           var data = await resp.json();
-          if (data && data.aems) {
+          if (readGeneration === _readGeneration[projectId] && data && data.aems) {
             mergeFromSupabase(projectId, data.aems || [], data.usms || [], data.dlbs || []);
             _cache[projectId]._loaded = true;
             // Persist merged data back to localforage
@@ -129,14 +162,15 @@
       if (!projectId) return;
       ensureCacheEntry(projectId);
       clearSyncTimer(projectId);
-      await pushToSupabase(projectId);
+      return MemoryModule.syncNow(projectId);
     },
 
     /** Immediate Supabase sync (no debounce). For new/updated memories only. */
     syncNow: function(projectId) {
-      if (!projectId) return;
+      if (!projectId) return Promise.reject(new Error('projectId required'));
       clearSyncTimer(projectId);
-      pushToSupabase(projectId);
+      ensureCacheEntry(projectId);
+      return queueProjectWrite(projectId, function() { return pushToSupabase(projectId); });
     },
 
     /**
@@ -163,8 +197,9 @@
         if (c.aems.length > AEM_CAP) c.aems.length = AEM_CAP;
       }
       _bm25[projectId] = rebuildBM25Sync(projectId);
+      markDirty(projectId, aem.id);
       MemoryModule.save(projectId);
-      MemoryModule.syncNow(projectId);
+      return reportSyncFailure(projectId, MemoryModule.syncNow(projectId));
     },
 
     /**
@@ -186,8 +221,9 @@
         c.usms.unshift(usm);
         if (c.usms.length > USM_CAP) c.usms.length = USM_CAP;
       }
+      markDirty(projectId, usm.id);
       MemoryModule.save(projectId);
-      MemoryModule.syncNow(projectId);
+      return reportSyncFailure(projectId, MemoryModule.syncNow(projectId));
     },
 
     /**
@@ -197,21 +233,39 @@
      * @param {Object} data — fields to merge
      */
     update: function(projectId, id, data) {
-      if (!projectId || !id) return;
+      if (!projectId || !id || !data || typeof data !== 'object') return Promise.resolve({ ok: false, reason: 'invalid update' });
       ensureCacheEntry(projectId);
+      if (_deleteIntents[projectId] && _deleteIntents[projectId][id]) {
+        return Promise.reject(memoryMutationError('MEMORY_DELETE_IN_PROGRESS', 'memory delete already started', 409));
+      }
       var c = _cache[projectId];
+      var safeData = {};
+      LOCAL_UPDATE_FIELDS.forEach(function(field) {
+        if (Object.prototype.hasOwnProperty.call(data, field)) safeData[field] = data[field];
+      });
       var found = false;
       ['aems','usms','dlbs'].forEach(function(layer) {
         var idx = findIndexById(c[layer], id);
         if (idx >= 0) {
-          Object.assign(c[layer][idx], data);
+          if (Object.prototype.hasOwnProperty.call(safeData, 'content')) {
+            delete c[layer][idx]._contentSource;
+            Object.defineProperty(c[layer][idx], 'content', {
+              value: safeData.content,
+              writable: true,
+              configurable: true,
+              enumerable: true
+            });
+          }
+          Object.assign(c[layer][idx], safeData);
           found = true;
         }
       });
       if (found) {
+        markDirty(projectId, id);
         MemoryModule.save(projectId);
-        MemoryModule.syncNow(projectId);
+        return MemoryModule.syncNow(projectId);
       }
+      return Promise.resolve({ ok: false, reason: 'memory not found' });
     },
 
     /**
@@ -220,15 +274,56 @@
      * @param {string} id
      */
     remove: function(projectId, id) {
-      if (!projectId || !id) return;
+      if (!projectId || !id) return Promise.reject(new Error('projectId and id required'));
       ensureCacheEntry(projectId);
       var c = _cache[projectId];
-      ['aems','usms','dlbs'].forEach(function(layer) {
-        c[layer] = c[layer].filter(function(m) { return m.id !== id; });
+      if (_deleteIntents[projectId][id]) {
+        return Promise.reject(memoryMutationError('MEMORY_DELETE_IN_PROGRESS', 'memory delete already started', 409));
+      }
+      var revision = _mutationRevision[projectId] || 0;
+      var memoryRevision = getMemoryRevision(projectId, id);
+      var hadLocalRecord = ['aems', 'usms', 'dlbs'].some(function(layer) {
+        return findIndexById(c[layer], id) >= 0;
       });
-      // Also delete from Supabase
-      fetch(BACKEND + '/api/memories/' + encodeURIComponent(id), { method: 'DELETE' }).catch(function(){});
-      MemoryModule.save(projectId);
+      var url = BACKEND + '/api/memories/' + encodeURIComponent(id) + '?projectId=' + encodeURIComponent(projectId);
+      var token = {};
+      _deleteIntents[projectId][id] = token;
+      var queued = queueProjectWrite(projectId, async function() {
+        var resp = await fetch(url, { method: 'DELETE' });
+        var payload = null;
+        try { payload = await resp.json(); } catch (e) {}
+        if (!resp.ok) {
+          var error = new Error((payload && payload.error) || ('memory delete failed: ' + resp.status));
+          error.status = resp.status;
+          error.code = payload && payload.code;
+          error.localRecordRetained = hadLocalRecord;
+          throw error;
+        }
+        invalidateReadGeneration(projectId);
+        if (getMemoryRevision(projectId, id) !== memoryRevision) {
+          markDirty(projectId, id);
+          throw memoryMutationError('MEMORY_DELETE_CONFLICT', 'memory changed while delete was in flight', 409, {
+            remoteDeleted: true,
+            localRecordRetained: hadLocalRecord,
+            localRemoved: false
+          });
+        }
+        ['aems', 'usms', 'dlbs'].forEach(function(layer) {
+          c[layer] = c[layer].filter(function(m) { return m.id !== id; });
+        });
+        clearPendingMemory(projectId, id);
+        if ((_mutationRevision[projectId] || 0) === revision) _dirty[projectId] = hasPendingSync(projectId);
+        else _dirty[projectId] = true;
+        await persistCache(projectId);
+        return { ok: true, deleted: 1, localRemoved: hadLocalRecord };
+      });
+      return queued.then(function(result) {
+        if (_deleteIntents[projectId][id] === token) delete _deleteIntents[projectId][id];
+        return result;
+      }, function(error) {
+        if (_deleteIntents[projectId][id] === token) delete _deleteIntents[projectId][id];
+        throw error;
+      });
     },
 
     // ── Query ──
@@ -426,8 +521,9 @@
       }
 
       _bm25[projectId] = rebuildBM25Sync(projectId);
+      markDirty(projectId);
       MemoryModule.save(projectId);
-      MemoryModule.sync(projectId); // immediate sync for imports
+      reportSyncFailure(projectId, MemoryModule.sync(projectId)); // immediate sync for imports
       return result;
     },
 
@@ -538,6 +634,7 @@
 
       var totalMigrated = 0;
       var projectIds = [];
+      var migrationFailed = false;
 
       // 1. Read old warmbuddy-store
       try {
@@ -610,20 +707,23 @@
             // Sync this project's merged memories
             if (allMems.length > 0) {
               try {
-                await fetch(BACKEND + '/api/memories/sync', {
+                var syncResp = await fetch(BACKEND + '/api/memories/sync', {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({ projectId: proj.id, memories: allMems })
                 });
+                if (!syncResp.ok) throw new Error('HTTP ' + syncResp.status);
                 totalMigrated += allMems.length;
                 console.log('[MemoryModule] Migrated', allMems.length, 'memories for project', proj.id);
               } catch (e) {
+                migrationFailed = true;
                 console.warn('[MemoryModule] Migration failed for project', proj.id, ':', e.message);
               }
             }
           }
         }
       } catch (e) {
+        migrationFailed = true;
         console.warn('[MemoryModule] warmbuddy-store read failed:', e.message);
       }
 
@@ -679,27 +779,38 @@
 
             if (fileMems.length > 0) {
               try {
-                await fetch(BACKEND + '/api/memories', {
+                var batchResp = await fetch(BACKEND + '/api/memories', {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({ projectId: pid, memories: fileMems })
                 });
+                if (!batchResp.ok) throw new Error('HTTP ' + batchResp.status);
                 totalMigrated += fileMems.length;
-              } catch (e) {}
+              } catch (e) {
+                migrationFailed = true;
+                console.warn('[MemoryModule] Migration failed for file', key, ':', e.message);
+              }
             }
-          } catch (e) {}
+          } catch (e) {
+            migrationFailed = true;
+            console.warn('[MemoryModule] Memory file read failed:', e.message);
+          }
         }
-      } catch (e) {}
+      } catch (e) {
+        migrationFailed = true;
+        console.warn('[MemoryModule] Memory file listing failed:', e.message);
+      }
 
       // Mark migration complete
-      await localforage.setItem(CACHE_KEY_MIGRATED, true);
-      console.log('[MemoryModule] Migration complete:', totalMigrated, 'total memories across', projectIds.length, 'projects');
-      return { migrated: totalMigrated, projects: projectIds.length };
+      if (!migrationFailed) await localforage.setItem(CACHE_KEY_MIGRATED, true);
+      console.log('[MemoryModule] Migration ' + (migrationFailed ? 'incomplete' : 'complete') + ':', totalMigrated, 'total memories across', projectIds.length, 'projects');
+      return { migrated: totalMigrated, projects: projectIds.length, failed: migrationFailed };
     },
 
     // ── Debug / Internal ──
     _cache: _cache,
     _dirty: _dirty,
+    _pendingSync: _pendingSync,
 
     /**
      * Directly set patterns and profiles on project cache (used by migrateStore).
@@ -819,10 +930,11 @@
             console.warn('[USM] Owner no longer exists; generation result discarded');
             return;
           }
-          MemoryModule.update(projectId, usmId, {
+          var updateResult = MemoryModule.update(projectId, usmId, {
             summary: summary, primaryLabel: primary, secondaryLabel: secondary,
             semanticKeywords: keywords, emotionalLabels: []
           });
+          reportSyncFailure(projectId, updateResult);
           var usmObj = null;
           var usms = (_cache[projectId] && _cache[projectId].usms) || [];
           for (var ui = 0; ui < usms.length; ui++) { if (usms[ui].id === usmId) { usmObj = usms[ui]; break; } }
@@ -926,7 +1038,7 @@
           if (_bm25[store.activeProject]) _bm25[store.activeProject]._dirty = true;
           AppCore.saveStore();
           MemoryModule.buildRelatedEdges(store.activeProject, ltm);
-          MemoryModule.syncNow(store.activeProject);
+          reportSyncFailure(store.activeProject, MemoryModule.syncNow(store.activeProject));
           console.log('[LTM] Generated:', memContent);
         }
       } catch (e) {
@@ -1657,9 +1769,9 @@
      * Manually set a memory's domain label. Reverting to 未分类 severs all its edges.
      */
     setMemoryLabel: function(projectId, id, primaryLabel, secondaryLabel) {
-      if (!projectId || !id) return;
+      if (!projectId || !id) return Promise.reject(new Error('projectId and id required'));
       var mem = _findMemAnywhere(projectId, id);
-      if (!mem) return;
+      if (!mem) return Promise.resolve({ ok: false, reason: 'memory not found' });
       mem.primaryLabel = primaryLabel || '未分类';
       mem.secondaryLabel = secondaryLabel || null;
       if (mem.primaryLabel === '未分类') {
@@ -1667,9 +1779,10 @@
       } else {
         MemoryModule.buildRelatedEdges(projectId, mem);
       }
+      markDirty(projectId, id);
       MemoryModule.save(projectId);
-      MemoryModule.syncNow(projectId);
       AppCore.saveStore();
+      return MemoryModule.syncNow(projectId);
     }
 
   };
@@ -1696,6 +1809,84 @@
       };
     }
     if (!_dirty[projectId]) _dirty[projectId] = false;
+    if (_mutationRevision[projectId] === undefined) _mutationRevision[projectId] = 0;
+    if (!_memoryRevision[projectId]) _memoryRevision[projectId] = {};
+    if (_readGeneration[projectId] === undefined) _readGeneration[projectId] = 0;
+    if (!_pendingSync[projectId]) _pendingSync[projectId] = normalizePendingSync(null, _mutationRevision[projectId]);
+    if (!_deleteIntents[projectId]) _deleteIntents[projectId] = {};
+  }
+
+  function markDirty(projectId, memoryId) {
+    ensureCacheEntry(projectId);
+    _dirty[projectId] = true;
+    _mutationRevision[projectId] = (_mutationRevision[projectId] || 0) + 1;
+    var pending = _pendingSync[projectId];
+    pending.revision = _mutationRevision[projectId];
+    if (memoryId === undefined || memoryId === null) {
+      pending.all = true;
+      return;
+    }
+    var id = String(memoryId);
+    var nextVersion = (_memoryRevision[projectId][id] || 0) + 1;
+    _memoryRevision[projectId][id] = nextVersion;
+    pending.ids[id] = nextVersion;
+  }
+
+  function normalizePendingSync(value, fallbackRevision) {
+    var pending = value && typeof value === 'object' ? value : {};
+    var ids = pending.ids && typeof pending.ids === 'object' ? pending.ids : {};
+    return {
+      revision: Number.isFinite(pending.revision) ? pending.revision : fallbackRevision || 0,
+      all: pending.all === true,
+      ids: ids
+    };
+  }
+
+  function hasPendingSync(projectId) {
+    ensureCacheEntry(projectId);
+    var pending = _pendingSync[projectId];
+    return pending.all || Object.keys(pending.ids).length > 0;
+  }
+
+  function hasPendingMemory(projectId, memoryId) {
+    ensureCacheEntry(projectId);
+    var pending = _pendingSync[projectId];
+    return pending.all || Object.prototype.hasOwnProperty.call(pending.ids, String(memoryId));
+  }
+
+  function getMemoryRevision(projectId, memoryId) {
+    ensureCacheEntry(projectId);
+    return _memoryRevision[projectId][String(memoryId)] || 0;
+  }
+
+  function invalidateReadGeneration(projectId) {
+    ensureCacheEntry(projectId);
+    _readGeneration[projectId] += 1;
+  }
+
+  function clearPendingMemory(projectId, memoryId) {
+    ensureCacheEntry(projectId);
+    delete _pendingSync[projectId].ids[String(memoryId)];
+  }
+
+  function memoryMutationError(code, message, status, details) {
+    var error = new Error(message);
+    error.code = code;
+    error.status = status;
+    if (details) Object.assign(error, details);
+    return error;
+  }
+
+  function queueProjectWrite(projectId, operation) {
+    ensureCacheEntry(projectId);
+    var previous = _projectWriteChains[projectId] || Promise.resolve();
+    var queued = previous.then(operation);
+    var tail = queued.catch(function() {});
+    _projectWriteChains[projectId] = tail;
+    tail.then(function() {
+      if (_projectWriteChains[projectId] === tail) delete _projectWriteChains[projectId];
+    });
+    return queued;
   }
 
   function emptyPersonalityProfiles() {
@@ -1745,9 +1936,20 @@
       var seenIds = {};
       // Process Supabase rows
       supRows.forEach(function(row) {
-        var mem = row.metadata || row;
+        if (hasPendingMemory(projectId, row.id)) return;
+        var hasSourceMetadata = row.metadata && typeof row.metadata === 'object' && !Array.isArray(row.metadata);
+        var mem = hasSourceMetadata ? row.metadata : row;
+        var hasSourceContent = hasSourceMetadata &&
+          Object.prototype.hasOwnProperty.call(mem, 'content') &&
+          mem._contentSource !== CLOUD_CONTENT_SOURCE;
         mem.id = row.id;
-        mem.content = row.content;
+        if (hasSourceContent) delete mem._contentSource;
+        else {
+          // Keep the bounded database column in the local recovery cache, but
+          // mark it so slimMetadata does not present it as source material.
+          mem.content = row.content;
+          mem._contentSource = CLOUD_CONTENT_SOURCE;
+        }
         mem.type = row.type;
         mem.starred = row.starred;
         mem.created_at = row.created_at;
@@ -1789,6 +1991,9 @@
         lastMaintenance: c.lastMaintenance,
         coreOverview: c.coreOverview,
         _labelMigrationDone: c._labelMigrationDone,
+        _mutationRevision: _mutationRevision[projectId] || 0,
+        _memoryRevision: cloneForStorage(_memoryRevision[projectId] || {}),
+        _pendingSync: cloneForStorage(_pendingSync[projectId] || normalizePendingSync(null, 0)),
         _version: 1
       });
     } catch (e) {
@@ -1800,7 +2005,7 @@
     clearSyncTimer(projectId);
     _syncTimers[projectId] = setTimeout(function() {
       delete _syncTimers[projectId];
-      pushToSupabase(projectId);
+      reportSyncFailure(projectId, MemoryModule.syncNow(projectId));
     }, SYNC_DEBOUNCE_MS);
   }
 
@@ -1816,15 +2021,33 @@
   function slimMetadata(m) {
     if (!m || typeof m !== 'object') return m;
     var slim = {};
+    var isCloudContentFallback = m._contentSource === CLOUD_CONTENT_SOURCE;
     for (var k in m) {
-      if (k !== 'rawDialogue' && k !== 'raw_quote') slim[k] = m[k];
+      if (k === 'content' && isCloudContentFallback) continue;
+      if (k !== 'rawDialogue' && k !== 'raw_quote' && !SYNC_BOOKKEEPING_FIELDS[k]) slim[k] = m[k];
     }
     return slim;
   }
 
+  function cloneForStorage(value) {
+    return value === undefined ? value : JSON.parse(JSON.stringify(value));
+  }
+
+  function reportSyncFailure(projectId, promise) {
+    if (!promise || typeof promise.catch !== 'function') return Promise.resolve(promise);
+    return promise.catch(function(error) {
+      console.warn('[MemoryModule] Supabase sync failed for project ' + projectId + ':', error.message);
+      if (typeof UIModule !== 'undefined' && UIModule && typeof UIModule.toast === 'function') {
+        UIModule.toast('本地已保存，云端同步失败');
+      }
+      return { ok: false, error: error, projectId: projectId };
+    });
+  }
+
   async function pushToSupabase(projectId) {
     var c = _cache[projectId];
-    if (!c || !c._loaded) return;
+    if (!c || !c._loaded) return { ok: false, reason: 'memory cache not loaded' };
+    var revision = _mutationRevision[projectId] || 0;
 
     var allMems = [];
     c.aems.forEach(function(m) {
@@ -1843,37 +2066,100 @@
       allMems.push({ id: m.id, content: m.content || m.summary || '', type: 'long_term', layer: 'long_term', starred: m.starred || false, metadata: slimMetadata(m) });
     });
 
-    if (allMems.length === 0) return;
-
-    try {
-      var resp = await fetch(BACKEND + '/api/memories', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ projectId: projectId, memories: allMems.slice(0, 500) })
-      });
-      if (!resp.ok) console.warn('[MemoryModule] Supabase sync failed:', resp.status);
-      else {
-        _dirty[projectId] = false;
-        var syncedAt = new Date().toISOString();
-        var ltmTouched = false;
-        for (var i = 0; i < allMems.length; i++) {
-          var layer = allMems[i].layer;
-          if (layer === 'ai_emotional' || layer === 'aem') {
-            var idx = findIndexById(c.aems, allMems[i].id);
-            if (idx >= 0) c.aems[idx]._syncedAt = syncedAt;
-          } else if (layer === 'user_starred' || layer === 'usm') {
-            var idx2 = findIndexById(c.usms, allMems[i].id);
-            if (idx2 >= 0) c.usms[idx2]._syncedAt = syncedAt;
-          } else if (layer === 'long_term' || layer === 'ltm') {
-            var idx3 = findIndexById(ltms, allMems[i].id);
-            if (idx3 >= 0) { ltms[idx3]._syncedAt = syncedAt; ltmTouched = true; }
-          }
-        }
-        if (ltmTouched) AppCore.saveStore();
+    var seenIds = new Set();
+    for (var memoryIndex = 0; memoryIndex < allMems.length; memoryIndex++) {
+      var memoryId = String(allMems[memoryIndex].id);
+      if (seenIds.has(memoryId)) {
+        var duplicateError = new Error('memory sync contains duplicate IDs');
+        duplicateError.code = 'DUPLICATE_MEMORY_ID';
+        duplicateError.status = 400;
+        throw duplicateError;
       }
-    } catch (e) {
-      console.warn('[MemoryModule] Supabase sync error:', e.message);
+      seenIds.add(memoryId);
     }
+    var syncVersions = {};
+    allMems.forEach(function(memory) { syncVersions[String(memory.id)] = getMemoryRevision(projectId, memory.id); });
+    if (allMems.length === 0) {
+      if ((_mutationRevision[projectId] || 0) === revision) {
+        _pendingSync[projectId].all = false;
+        _pendingSync[projectId].ids = {};
+        _dirty[projectId] = false;
+        await persistCache(projectId);
+      }
+      return { ok: true, count: 0, batches: 0 };
+    }
+
+    var batches = [];
+    for (var start = 0; start < allMems.length; start += SYNC_BATCH_SIZE) {
+      batches.push(allMems.slice(start, start + SYNC_BATCH_SIZE));
+    }
+    var completedIds = [];
+    for (var batchIndex = 0; batchIndex < batches.length; batchIndex++) {
+      var payloadMems = batches[batchIndex];
+      var responseBody = null;
+      var resp = null;
+      try {
+        resp = await fetch(BACKEND + '/api/memories', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ projectId: projectId, memories: payloadMems })
+        });
+        try { responseBody = await resp.json(); } catch (e) {}
+      } catch (networkError) {
+        networkError.partial = completedIds.length > 0;
+        networkError.completedBatches = batchIndex;
+        networkError.totalBatches = batches.length;
+        networkError.completedIds = completedIds.slice();
+        networkError.writtenIds = completedIds.slice();
+        networkError.uncertainIds = payloadMems.map(function(memory) { return memory.id; });
+        throw networkError;
+      }
+      if (!resp.ok) {
+        var syncError = new Error((responseBody && responseBody.error) || ('memory sync failed: ' + resp.status));
+        syncError.status = resp.status;
+        syncError.code = responseBody && responseBody.code;
+        syncError.response = responseBody;
+        syncError.partial = Boolean(responseBody && responseBody.partial) || completedIds.length > 0 || Boolean(responseBody && responseBody.writtenIds && responseBody.writtenIds.length);
+        syncError.completedBatches = batchIndex;
+        syncError.totalBatches = batches.length;
+        syncError.completedIds = completedIds.slice();
+        syncError.writtenIds = completedIds.concat(responseBody && Array.isArray(responseBody.writtenIds) ? responseBody.writtenIds : []);
+        syncError.uncertainIds = responseBody && Array.isArray(responseBody.uncertainIds)
+          ? responseBody.uncertainIds.slice()
+          : payloadMems.map(function(memory) { return memory.id; });
+        if (responseBody && Array.isArray(responseBody.failedIds)) syncError.failedIds = responseBody.failedIds.slice();
+        throw syncError;
+      }
+      completedIds = completedIds.concat(payloadMems.map(function(memory) { return memory.id; }));
+    }
+
+    var currentRevision = _mutationRevision[projectId] || 0;
+    var stale = currentRevision !== revision;
+    var syncedAt = new Date().toISOString();
+    var ltmTouched = false;
+    for (var i = 0; i < allMems.length; i++) {
+      var syncedMemory = allMems[i];
+      var id = String(syncedMemory.id);
+      if (getMemoryRevision(projectId, id) !== syncVersions[id]) continue;
+      if (_pendingSync[projectId].ids[id] === syncVersions[id]) delete _pendingSync[projectId].ids[id];
+      var layer = syncedMemory.layer;
+      if (layer === 'ai_emotional' || layer === 'aem') {
+        var idx = findIndexById(c.aems, syncedMemory.id);
+        if (idx >= 0) c.aems[idx]._syncedAt = syncedAt;
+      } else if (layer === 'user_starred' || layer === 'usm') {
+        var idx2 = findIndexById(c.usms, syncedMemory.id);
+        if (idx2 >= 0) c.usms[idx2]._syncedAt = syncedAt;
+      } else if (layer === 'long_term' || layer === 'ltm') {
+        var idx3 = findIndexById(ltms, syncedMemory.id);
+        if (idx3 >= 0) { ltms[idx3]._syncedAt = syncedAt; ltmTouched = true; }
+      }
+    }
+    if (!stale && _pendingSync[projectId].revision === revision) _pendingSync[projectId].all = false;
+    _pendingSync[projectId].revision = currentRevision;
+    _dirty[projectId] = stale || hasPendingSync(projectId);
+    if (ltmTouched) AppCore.saveStore();
+    await persistCache(projectId);
+    return { ok: true, count: allMems.length, batches: batches.length, stale: stale, truncated: false };
   }
 
   // ═══════════════════════════════════════════

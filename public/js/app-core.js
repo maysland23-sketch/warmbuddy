@@ -1109,7 +1109,12 @@ var AppCore = (function() {
       var ms = store.memorySystem;
       if (!ms._lastWeeklyWrite) ms._lastWeeklyWrite = '';
       if (now.getDay() === 0 && ms._lastWeeklyWrite !== today) {
-        for (var i = 0; i < store.projects.length; i++) { MemoryModule.sync(store.projects[i].id); }
+        for (var i = 0; i < store.projects.length; i++) {
+          var weeklySync = MemoryModule.sync(store.projects[i].id);
+          if (weeklySync && typeof weeklySync.catch === 'function') {
+            weeklySync.catch(function(error) { console.warn('[weekly-write] memory sync failed:', error.message); });
+          }
+        }
         ms._lastWeeklyWrite = today;
         AppCore._flushEvictedMessages();
         console.log('[weekly-write] v3 memory sync triggered for all projects');

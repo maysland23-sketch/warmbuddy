@@ -1896,11 +1896,15 @@ async function deleteLabel(primary, secondary){
 }
 
 function openLabelPicker(memId, curPrimary, curSecondary){
+  var openedProject = getActiveProject();
+  var openedProjectId = openedProject && openedProject.id;
+  if (!openedProjectId) return;
   var catalog = MemoryModule.getLabelCatalog() || {};
   var primaries = Object.keys(catalog);
   var primaryOpts = '<option value="未分类"'+(curPrimary==='未分类'?' selected':'')+'>未分类</option>';
   primaries.forEach(function(p){ primaryOpts += '<option value="'+jsq(p)+'"'+(p===curPrimary?' selected':'')+'>'+AppCore.escapeHtml(p)+'</option>'; });
   var body = '<input type="hidden" id="labelPickerMemId" value="'+jsq(memId)+'">' +
+    '<input type="hidden" id="labelPickerProjectId" value="'+jsq(openedProjectId)+'">' +
     '<div style="font-size:11px;color:var(--text-lighter);margin-bottom:4px;">primary</div>' +
     '<select id="labelPickerPrimary" class="modal-input" style="margin-bottom:10px;" onchange="updateLabelPickerSecondary()">'+primaryOpts+'</select>' +
     '<div style="font-size:11px;color:var(--text-lighter);margin-bottom:4px;">secondary</div>' +
@@ -1923,16 +1927,22 @@ function updateLabelPickerSecondary(preselected){
   sel.innerHTML = opts;
 }
 
-function applyLabel(){
-  var proj = getActiveProject(); if(!proj) return;
+async function applyLabel(){
+  var projectId = ($('labelPickerProjectId') ? $('labelPickerProjectId').value : '');
   var memId = ($('labelPickerMemId') ? $('labelPickerMemId').value : '');
   var primary = ($('labelPickerPrimary') ? $('labelPickerPrimary').value : '未分类');
   var secondary = ($('labelPickerSecondary') && $('labelPickerSecondary').value) ? $('labelPickerSecondary').value : null;
-  if(!memId){ closeModal(); return; }
-  MemoryModule.setMemoryLabel(proj.id, memId, primary, secondary);
-  closeModal();
-  renderMemoryPanelBody();
-  UIModule.toast(primary==='未分类' ? '设为未分类，关联已解除' : 'label updated');
+  if(!projectId || !memId){ closeModal(); return; }
+  try {
+    await MemoryModule.setMemoryLabel(projectId, memId, primary, secondary);
+    closeModal();
+    renderMemoryPanelBody();
+    UIModule.toast(primary==='未分类' ? '设为未分类，关联已解除' : 'label updated');
+  } catch(e) {
+    closeModal();
+    renderMemoryPanelBody();
+    UIModule.toast('本地已保存，云端同步失败');
+  }
 }
 // v2.0: Manual export — full 3-layer format with exportMeta
 function triggerWeeklyExport(){
