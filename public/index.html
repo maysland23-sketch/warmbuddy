@@ -1245,6 +1245,7 @@ textarea::-webkit-scrollbar { width: 0; display: none; }
 <script src="js/litterbox.js"></script>
 <script src="js/diary.js"></script>
 <script src="js/bookshelf.js"></script>
+<script src="js/backup-snapshot.js"></script>
 <script src="js/backup.js"></script>
 <script src="js/email.js"></script>
 <script src="js/weather.js"></script>
@@ -1344,7 +1345,6 @@ let currentMemoryTab = 'memories';
 let coreTabPage = 0;
 const CORE_PAGE_SIZE = 30;
 let currentTokenFilter = 'all'; // Phase 3: token call history filter
-let pendingImportData = null;
 
 // Opt2: Compute content fingerprint for dynamic context caching
 function getDynamicCtxFingerprint() { return AppCore.getCtxFingerprint(); }
@@ -3027,38 +3027,8 @@ async function exportAllData() { var m = AppCore.getModule('backup'); if (m) awa
 function importAllData() { var m = AppCore.getModule('backup'); if (m) m.importData(); }
 
 async function executeImport() {
-  if (!pendingImportData) return;
-  console.log('[import] executeImport called');
-  store._importLock = true; closeModal();  // _importLock blocks saveStore during reload window
-
-  // Remove old warmbuddy- keys from localforage + localStorage (belt-and-suspenders)
-  var allKeys = await localforage.keys();
-  for (var ki = 0; ki < allKeys.length; ki++) {
-    var k = allKeys[ki];
-    if (k && (k.startsWith('warmbuddy-') || k === 'userLocation')) {
-      await localforage.removeItem(k);
-    }
-  }
-  // Also clear legacy localStorage (in case of dual-write safety net)
-  for (var li = 0; li < localStorage.length; li++) {
-    var lk = localStorage.key(li);
-    if (lk && (lk.startsWith('warmbuddy-') || lk === 'userLocation')) {
-      localStorage.removeItem(lk);
-    }
-  }
-
-  // Write imported data — value may be a JS object (new) or JSON string (old backup)
-  var entries = Object.entries(pendingImportData);
-  for (var ei = 0; ei < entries.length; ei++) {
-    var key = entries[ei][0];
-    var v = entries[ei][1];
-    var value = (typeof v === 'string') ? JSON.parse(v) : v;
-    await localforage.setItem(key, value);
-  }
-
-  pendingImportData = null;
- UIModule.toast('📤 数据已导入，即将刷新…');
-  location.reload();
+  var m = AppCore.getModule('backup');
+  if (m && m.executeImport) return m.executeImport();
 }
 
 function clearAllData(){

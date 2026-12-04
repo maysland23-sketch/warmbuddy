@@ -6,8 +6,6 @@
 var BackupModule = (function() {
   'use strict';
 
-  var pendingImportData = null;
-
   function isCodexSidecarKey(key) {
     var value = String(key || '');
     return (typeof CodexModule !== 'undefined' && CodexModule.isCodexSidecarKey && CodexModule.isCodexSidecarKey(value)) ||
@@ -34,91 +32,153 @@ var BackupModule = (function() {
   // ── Core export/import ──
 
   async function exportAllData() {
-    var data = {};
-    var allKeys = await localforage.keys();
-    for (var i = 0; i < allKeys.length; i++) {
-      var key = allKeys[i];
-      if (isBackupDataKey(key)) {
-        try {
-          var val = await localforage.getItem(key);
-          data[key] = typeof val === 'string' ? val : JSON.stringify(val);
-        } catch (e) { data[key] = null; }
-      }
+    if (typeof BackupSnapshotModule === 'undefined') {
+      UIModule.toast('❌ 快照模块不可用，未生成导出文件');
+      return { ok: false, error: { code: 'MODULE_UNAVAILABLE', message: '快照模块不可用' } };
+    }
+    var captured = await BackupSnapshotModule.capture();
+    if (!captured.ok) {
+      UIModule.toast('❌ 本机持久材料导出失败：' + captured.error.code);
+      return captured;
+    }
+    var text;
+    try {
+      text = await BackupSnapshotModule.serialize(captured.snapshot);
+    } catch (error) {
+      UIModule.toast('❌ 快照编码失败：' + (error.code || 'ENCODING_FAILED'));
+      return { ok: false, error: error };
     }
     var date = new Date().toISOString().slice(0, 10);
-    var blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    var filename = 'warmbuddy_local_snapshot_' + date + '.wb-snapshot';
+    var blob = new Blob([text], { type: 'application/x-warmbuddy-snapshot' });
     var a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = 'warmbuddy_backup_' + date + '.json';
+    a.download = filename;
     a.click();
     URL.revokeObjectURL(a.href);
-    UIModule.toast('\u{1F4E5} 数据已导出，请妥善保存');
+    UIModule.toast('\u{1F4E5} 本机持久材料已导出，请妥善保存');
+    return { ok: true, snapshot: captured.snapshot, text: text, filename: filename };
   }
 
   function importAllData() {
     console.log('[import] importAllData called');
     var input = document.createElement('input');
-    input.type = 'file'; input.accept = '.json';
-    input.onchange = function(e) {
+    input.type = 'file'; input.accept = '.wb-snapshot,.json';
+    var completion = new Promise(function(resolve) {
+      input.onchange = function(e) {
       var file = e.target.files[0];
+      if (!file) { input.remove(); resolve({ ok: false, error: { code: 'NO_FILE', message: '未选择文件' } }); return; }
       console.log('[import] file selected:', file.name, file.size);
-      if (!file) { input.remove(); return; }
       var reader = new FileReader();
-      reader.onload = function(ev) {
+      reader.onload = async function(ev) {
         try {
-          var data = JSON.parse(ev.target.result);
-          console.log('[import] JSON parsed, keys:', Object.keys(data).length);
-          if (typeof data !== 'object' || !data || Array.isArray(data)) throw new Error('Invalid format');
-          pendingImportData = data;
-          console.log('[import] showing confirmation modal');
-          UIModule.showModal('确认导入', '<p style="font-size:14px;color:var(--text);line-height:1.6;">导入将覆盖当前所有数据（含聊天、日记、设置等），确定继续？</p>', [
-            { label: 'cancel', cls: 'cancel', onclick: function() { pendingImportData = null; UIModule.closeModal(); } },
-            { label: '确认导入', cls: 'danger', onclick: executeImport }
-          ]);
+          var inspected = await BackupSnapshotModule.inspect(ev.target.result);
+          if (!inspected.ok) {
+            showImportError(inspected.error);
+            resolve(inspected);
+            return;
+          }
+          showImportPreview(inspected);
+          resolve(inspected);
         } catch (err) {
-          UIModule.toast('❌ 文件格式无效，请检查是否为 warmbuddy 备份文件');
+          var failure = { ok: false, error: { code: 'IMPORT_CHECK_FAILED', message: '导入检查失败' } };
+          showImportError(failure.error);
+          resolve(failure);
         }
       };
       reader.readAsText(file);
       input.remove();
-    };
+      };
+    });
     input.click();
+    return completion;
   }
 
   async function executeImport() {
-    if (!pendingImportData) return;
-    console.log('[import] executeImport called');
-    var store = AppCore.getStore();
-    store._importLock = true;
-    if (typeof CodexModule !== 'undefined' && CodexModule.invalidateAll) CodexModule.invalidateAll();
-    UIModule.closeModal();
+    UIModule.toast('此版本支持快照检查，配套恢复功能尚未开放');
+    return { ok: false, error: { code: 'RESTORE_NOT_OPEN', message: '配套恢复功能尚未开放' } };
+  }
 
-    var allKeys = await localforage.keys();
-    for (var ki = 0; ki < allKeys.length; ki++) {
-      var k = allKeys[ki];
-      if (isBackupDataKey(k) || isCodexSidecarKey(k)) {
-        await localforage.removeItem(k);
-      }
-    }
-    for (var li = 0; li < localStorage.length; li++) {
-      var lk = localStorage.key(li);
-      if (isBackupDataKey(lk) || isCodexSidecarKey(lk)) {
-        localStorage.removeItem(lk);
-      }
-    }
+  function escapeHtml(value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
 
-    var entries = Object.entries(pendingImportData);
-    for (var ei = 0; ei < entries.length; ei++) {
-      var key = entries[ei][0];
-      if (isCodexSidecarKey(key) || !isBackupDataKey(key)) continue;
-      var v = entries[ei][1];
-      var value = (typeof v === 'string') ? JSON.parse(v) : v;
-      await localforage.setItem(key, value);
-    }
+  function listHtml(items, emptyText) {
+    if (!items || !items.length) return escapeHtml(emptyText || '无');
+    return '<ul>' + items.map(function(item) { return '<li>' + escapeHtml(item) + '</li>'; }).join('') + '</ul>';
+  }
 
-    pendingImportData = null;
-    UIModule.toast('\u{1F4E4} 数据已导入，即将刷新…');
-    location.reload();
+  function contentStateLabel(state) {
+    var labels = {
+      missing: '缺失',
+      'null': '明确为 null',
+      parsed: '可解析',
+      'parse-failed': '解析失败',
+      invalid: '状态无效'
+    };
+    return labels[state] || '未知状态';
+  }
+
+  function contentStateReason(state) {
+    var reasons = {
+      missing: '未找到该 Store 记录',
+      'null': '存储值明确为 null',
+      parsed: '内容可解析为 JSON',
+      'parse-failed': '原始字符串无法解析为 JSON',
+      invalid: '记录状态不符合快照格式',
+      unknown: '未提供内容状态'
+    };
+    return reasons[state] || reasons.unknown;
+  }
+
+  function comparisonLabel(comparison) {
+    if (comparison === 'same') return '两份内容一致。';
+    if (comparison === 'different') return '两份内容不同。';
+    return '两份材料暂无法比较。';
+  }
+
+  function showImportPreview(inspected) {
+    var preview = inspected.preview;
+    var body = '<div style="font-size:14px;color:var(--text);line-height:1.6;">';
+    if (inspected.kind === 'snapshot') {
+      var store = preview.store || {};
+      var content = store.content || {};
+      var localforageContent = content.localforage || 'unknown';
+      var localStorageContent = content.localStorage || 'unknown';
+      var anomalies = preview.anomalies || [];
+      body += '<p>' + escapeHtml(preview.message) + '</p>';
+      body += '<p>范围：' + escapeHtml(preview.scope) + '；cloudFetched=' + escapeHtml(preview.cloudFetched) + '。<br>持久条目：' + escapeHtml(preview.entryCount) + '。</p>';
+      body += '<p>项目/缓存：' + listHtml(preview.projectLabels, '未解析到项目') + listHtml(preview.cacheProjectIds, '未发现 mm_cache 项目') + '</p>';
+      body += '<p>双 Store：localforage=' + escapeHtml(store.localforage) + '，localStorage=' + escapeHtml(store.localStorage) + '；' +
+        comparisonLabel(store.comparison) + '<br>' +
+        '内容状态：localforage=' + escapeHtml(contentStateLabel(localforageContent)) + '（' + escapeHtml(contentStateReason(localforageContent)) + '）；' +
+        'localStorage=' + escapeHtml(contentStateLabel(localStorageContent)) + '（' + escapeHtml(contentStateReason(localStorageContent)) + '）。<br>' +
+        escapeHtml(store.readPriority) + '</p>';
+      body += '<p>排除项：' + escapeHtml((preview.exclusions || []).length) + '。</p>';
+      body += anomalies.length ? '<p>异常说明：</p>' + listHtml(anomalies, '无') : '<p>异常：无。</p>';
+      body += '<p><strong>此版本支持快照检查，配套恢复功能尚未开放。</strong> 不会覆盖现有数据。</p>';
+    } else {
+      body += '<p>' + escapeHtml(preview.message) + '</p>';
+      body += '<p>文件条目：' + escapeHtml(preview.entryCount) + '；键名：</p>' + listHtml(preview.keys, '无');
+      body += '<p>此入口已收敛为只读预览；文件仍可保留用于后续恢复处理。</p>';
+    }
+    body += '</div>';
+    UIModule.showModal(inspected.kind === 'snapshot' ? '本机快照检查' : '旧版备份预览', body, [
+      { label: '关闭', cls: 'cancel', onclick: UIModule.closeModal }
+    ]);
+  }
+
+  function showImportError(error) {
+    var message = error && error.message ? error.message : '文件格式无效，请检查导入材料';
+    UIModule.showModal('导入检查失败', '<p style="font-size:14px;color:var(--text);line-height:1.6;">' + escapeHtml(message) + '</p>', [
+      { label: '关闭', cls: 'cancel', onclick: UIModule.closeModal }
+    ]);
+    UIModule.toast('❌ 导入检查失败（文件无效）：' + escapeHtml(error && error.code || 'INVALID_FILE'));
   }
 
   function clearAll() {
