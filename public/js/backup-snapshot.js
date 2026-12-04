@@ -9,6 +9,7 @@ var BackupSnapshotModule = (function() {
   var HEADER = 'WB-LOCAL-SNAPSHOT/1';
   var FORMAT_VERSION = 1;
   var KEY_POLICY_VERSION = 'wb-local-persisted-v1';
+  var JSON_VALUE_UNDEFINED_ENCODING = 'json-value-undefined-v1';
   var DEFAULT_MAX_ATTEMPTS = 3;
   var LOCALFORAGE_EXACT_KEYS = ['warmbuddy-store', 'mm_migrated_v3', 'userLocation'];
   var LOCALSTORAGE_EXACT_KEYS = ['warmbuddy-store', 'userLocation'];
@@ -92,6 +93,159 @@ var BackupSnapshotModule = (function() {
     stack.pop();
   }
 
+  function assertExtendedValue(value, path, stack) {
+    var kind = typeof value;
+    if (kind === 'undefined' || value === null || kind === 'string' || kind === 'boolean') return;
+    if (kind === 'number') {
+      if (!isFinite(value)) throw makeError('UNSUPPORTED_VALUE', '不可无损编码的数值：' + path);
+      return;
+    }
+    if (kind !== 'object') throw makeError('UNSUPPORTED_VALUE', '不可无损编码的值：' + path);
+    stack = stack || [];
+    if (stack.indexOf(value) >= 0) throw makeError('UNSUPPORTED_VALUE', '检测到循环值：' + path);
+    stack.push(value);
+    if (Array.isArray(value)) {
+      for (var ai = 0; ai < value.length; ai++) {
+        if (ai in value) assertExtendedValue(value[ai], path + '[' + ai + ']', stack);
+      }
+    } else {
+      if (Object.prototype.toString.call(value) !== '[object Object]') {
+        throw makeError('UNSUPPORTED_VALUE', '仅支持 JSON 对象、数组和标量：' + path);
+      }
+      var keys = Object.keys(value);
+      for (var oi = 0; oi < keys.length; oi++) {
+        assertExtendedValue(value[keys[oi]], path + '.' + keys[oi], stack);
+      }
+    }
+    stack.pop();
+  }
+
+  function containsUndefined(value, stack) {
+    if (typeof value === 'undefined') return true;
+    if (value === null || typeof value !== 'object') return false;
+    stack = stack || [];
+    if (stack.indexOf(value) >= 0) return false;
+    stack.push(value);
+    var found = false;
+    if (Array.isArray(value)) {
+      for (var ai = 0; ai < value.length && !found; ai++) {
+        if (!(ai in value)) found = true;
+        else found = containsUndefined(value[ai], stack);
+      }
+    } else {
+      var keys = Object.keys(value);
+      for (var oi = 0; oi < keys.length && !found; oi++) {
+        found = containsUndefined(value[keys[oi]], stack);
+      }
+    }
+    stack.pop();
+    return found;
+  }
+
+  function jsonValueEncoding(value, path) {
+    assertExtendedValue(value, path);
+    return containsUndefined(value) ? JSON_VALUE_UNDEFINED_ENCODING : 'json-value';
+  }
+
+  function encodeExtendedValue(value, path, stack) {
+    var kind = typeof value;
+    if (kind === 'undefined') return { type: 'undefined' };
+    if (value === null) return { type: 'null' };
+    if (kind === 'string' || kind === 'boolean') return { type: kind, value: value };
+    if (kind === 'number') {
+      if (!isFinite(value)) throw makeError('UNSUPPORTED_VALUE', '不可无损编码的数值：' + path);
+      return { type: 'number', value: value };
+    }
+    if (kind !== 'object') throw makeError('UNSUPPORTED_VALUE', '不可无损编码的值：' + path);
+    path = path || '$';
+    stack = stack || [];
+    if (stack.indexOf(value) >= 0) throw makeError('UNSUPPORTED_VALUE', '检测到循环值：' + path);
+    stack.push(value);
+    var output;
+    if (Array.isArray(value)) {
+      var items = [];
+      for (var ai = 0; ai < value.length; ai++) {
+        items.push(ai in value ? encodeExtendedValue(value[ai], path + '[' + ai + ']', stack) : { type: 'hole' });
+      }
+      output = { type: 'array', items: items };
+    } else {
+      if (Object.prototype.toString.call(value) !== '[object Object]') {
+        throw makeError('UNSUPPORTED_VALUE', '仅支持 JSON 对象、数组和标量：' + path);
+      }
+      output = { type: 'object', properties: Object.keys(value).sort().map(function(key) {
+        return [key, encodeExtendedValue(value[key], path + '.' + key, stack)];
+      }) };
+    }
+    stack.pop();
+    return output;
+  }
+
+  function hasExactKeys(value, expected) {
+    var keys = Object.keys(value);
+    if (keys.length !== expected.length) return false;
+    for (var i = 0; i < expected.length; i++) {
+      if (!Object.prototype.hasOwnProperty.call(value, expected[i])) return false;
+    }
+    return true;
+  }
+
+  function invalidExtendedNode(path, reason) {
+    throw makeError('UNSUPPORTED_ENCODING', 'undefined 编码节点无效：' + path + '：' + reason);
+  }
+
+  function decodeExtendedValue(node, path, stack) {
+    path = path || '$';
+    if (!node || typeof node !== 'object' || Array.isArray(node) || typeof node.type !== 'string') {
+      invalidExtendedNode(path, '缺少 type');
+    }
+    if (node.type === 'undefined' || node.type === 'null' || node.type === 'hole') {
+      if (!hasExactKeys(node, ['type'])) invalidExtendedNode(path, '标量节点字段不正确');
+      if (node.type === 'undefined') return undefined;
+      if (node.type === 'null') return null;
+      invalidExtendedNode(path, 'hole 只能出现在数组中');
+    }
+    if (node.type === 'string' || node.type === 'boolean' || node.type === 'number') {
+      if (!hasExactKeys(node, ['type', 'value'])) invalidExtendedNode(path, '标量节点字段不正确');
+      if (node.type === 'string' && typeof node.value !== 'string') invalidExtendedNode(path, 'string value 无效');
+      if (node.type === 'boolean' && typeof node.value !== 'boolean') invalidExtendedNode(path, 'boolean value 无效');
+      if (node.type === 'number' && (typeof node.value !== 'number' || !isFinite(node.value))) invalidExtendedNode(path, 'number value 无效');
+      return node.value;
+    }
+    stack = stack || [];
+    if (stack.indexOf(node) >= 0) invalidExtendedNode(path, '检测到循环节点');
+    stack.push(node);
+    var output;
+    if (node.type === 'array') {
+      if (!hasExactKeys(node, ['type', 'items']) || !Array.isArray(node.items)) invalidExtendedNode(path, 'array 节点字段不正确');
+      output = new Array(node.items.length);
+      for (var ai = 0; ai < node.items.length; ai++) {
+        var item = node.items[ai];
+        if (item && item.type === 'hole') {
+          if (!hasExactKeys(item, ['type'])) invalidExtendedNode(path + '[' + ai + ']', 'hole 节点字段不正确');
+          continue;
+        }
+        output[ai] = decodeExtendedValue(item, path + '[' + ai + ']', stack);
+      }
+    } else if (node.type === 'object') {
+      if (!hasExactKeys(node, ['type', 'properties']) || !Array.isArray(node.properties)) invalidExtendedNode(path, 'object 节点字段不正确');
+      output = Object.create(null);
+      var seenKeys = new Set();
+      for (var pi = 0; pi < node.properties.length; pi++) {
+        var property = node.properties[pi];
+        if (!Array.isArray(property) || property.length !== 2 || typeof property[0] !== 'string') {
+          invalidExtendedNode(path + '.properties[' + pi + ']', '属性条目无效');
+        }
+        if (seenKeys.has(property[0])) invalidExtendedNode(path + '.' + property[0], '属性重复');
+        seenKeys.add(property[0]);
+        output[property[0]] = decodeExtendedValue(property[1], path + '.' + property[0], stack);
+      }
+    } else {
+      invalidExtendedNode(path, '未知节点类型：' + node.type);
+    }
+    stack.pop();
+    return output;
+  }
+
   function canonicalize(value) {
     if (Array.isArray(value)) return value.map(canonicalize);
     if (value && typeof value === 'object') {
@@ -120,7 +274,40 @@ var BackupSnapshotModule = (function() {
   }
 
   function encodeForComparison(record) {
-    return canonicalStringify(record);
+    return canonicalStringify(encodeExtendedValue(record, '$'));
+  }
+
+  function encodeSnapshotForWire(snapshot) {
+    var output = cloneJson(snapshot);
+    ['localforage', 'localStorage'].forEach(function(backend) {
+      var sourceEntry = snapshot.backends && snapshot.backends[backend];
+      var outputEntry = output.backends && output.backends[backend];
+      if (!sourceEntry || !outputEntry || !Array.isArray(sourceEntry.records) || !Array.isArray(outputEntry.records)) return;
+      sourceEntry.records.forEach(function(record, index) {
+        if (backend === 'localforage' && record.encoding === JSON_VALUE_UNDEFINED_ENCODING &&
+            Object.prototype.hasOwnProperty.call(record, 'value')) {
+          outputEntry.records[index].value = encodeExtendedValue(record.value, backend + '/' + record.key);
+        }
+      });
+    });
+    return output;
+  }
+
+  function decodeSnapshotFromWire(snapshot) {
+    var output = cloneJson(snapshot);
+    if (!snapshot.backends || typeof snapshot.backends !== 'object') return output;
+    ['localforage', 'localStorage'].forEach(function(backend) {
+      var sourceEntry = snapshot.backends[backend];
+      var outputEntry = output.backends && output.backends[backend];
+      if (backend !== 'localforage' || !sourceEntry || !outputEntry || !Array.isArray(sourceEntry.records)) return;
+      sourceEntry.records.forEach(function(record, index) {
+        if (record && record.encoding === JSON_VALUE_UNDEFINED_ENCODING &&
+            Object.prototype.hasOwnProperty.call(record, 'value')) {
+          outputEntry.records[index].value = decodeExtendedValue(record.value, backend + '/' + record.key);
+        }
+      });
+    });
+    return output;
   }
 
   function getClock(options) {
@@ -206,11 +393,8 @@ var BackupSnapshotModule = (function() {
           var value = await adapter.getItem(key);
           if (value === null) {
             records.push({ key: key, status: 'null', encoding: 'json-value', value: null });
-          } else if (typeof value === 'undefined') {
-            throw makeError('UNSUPPORTED_VALUE', 'localforage 值为 undefined：' + key);
           } else {
-            assertJsonValue(value, key);
-            records.push({ key: key, status: 'present', encoding: 'json-value', value: value });
+            records.push({ key: key, status: 'present', encoding: jsonValueEncoding(value, key), value: value });
           }
         } else {
           var rawValue = adapter.getItem(key);
@@ -422,16 +606,24 @@ var BackupSnapshotModule = (function() {
           if (backend === 'localStorage' && record.status === 'null') {
             return makeError('INVALID_STATUS', 'localStorage 不支持 null 记录状态');
           }
-          var expectedEncoding = backend === 'localforage' ? 'json-value' : 'utf8-string';
-          if (record.encoding !== expectedEncoding) return makeError('UNSUPPORTED_ENCODING', '不支持的编码：' + record.encoding);
           if (backend === 'localforage') {
+            if (record.status === 'null' && record.encoding !== 'json-value') {
+              return makeError('UNSUPPORTED_ENCODING', 'localforage null 记录不支持该编码：' + record.encoding);
+            }
+            if (record.status === 'present' && record.encoding !== 'json-value' && record.encoding !== JSON_VALUE_UNDEFINED_ENCODING) {
+              return makeError('UNSUPPORTED_ENCODING', '不支持的编码：' + record.encoding);
+            }
             if (!Object.prototype.hasOwnProperty.call(record, 'value')) return makeError('MISSING_FIELD', 'localforage 记录缺少 value');
             if (Object.prototype.hasOwnProperty.call(record, 'rawValue')) return makeError('INVALID_PAYLOAD', 'localforage 记录不应带 rawValue');
             if (record.status === 'null' && record.value !== null) return makeError('NULL_VALUE_REQUIRED', 'localforage null 记录的 value 必须为 null');
             if (record.status === 'present' && record.value === null) return makeError('PRESENT_NULL_VALUE', 'localforage present 记录不能使用 null value');
-            try { assertJsonValue(record.value, backend + '/' + record.key); }
+            try {
+              if (record.encoding === JSON_VALUE_UNDEFINED_ENCODING) assertExtendedValue(record.value, backend + '/' + record.key);
+              else assertJsonValue(record.value, backend + '/' + record.key);
+            }
             catch (error) { return error.code ? error : makeError('UNSUPPORTED_ENCODING', 'localforage 值无法编码'); }
           } else {
+            if (record.encoding !== 'utf8-string') return makeError('UNSUPPORTED_ENCODING', '不支持的编码：' + record.encoding);
             if (Object.prototype.hasOwnProperty.call(record, 'value')) return makeError('INVALID_PAYLOAD', 'localStorage 记录不应带 value');
             if (typeof record.rawValue !== 'string') return makeError('UNSUPPORTED_ENCODING', 'localStorage 记录缺少原始 UTF-8 字符串');
           }
@@ -574,7 +766,10 @@ var BackupSnapshotModule = (function() {
           !/^[0-9a-f]{64}$/.test(snapshot.integrity.digest || '')) {
         return { ok: false, error: makeError('UNSUPPORTED_ENCODING', '快照完整性编码或摘要规则不受支持') };
       }
-      var recordError = validateRecords(snapshot);
+      var decodedSnapshot;
+      try { decodedSnapshot = decodeSnapshotFromWire(snapshot); }
+      catch (decodeError) { return { ok: false, error: decodeError.code ? decodeError : makeError('UNSUPPORTED_ENCODING', 'undefined 编码无法解码') }; }
+      var recordError = validateRecords(decodedSnapshot);
       if (recordError) return { ok: false, error: recordError };
       var expectedDigest;
       try { expectedDigest = await digest(canonicalStringify(bodyForDigest(snapshot))); }
@@ -582,7 +777,7 @@ var BackupSnapshotModule = (function() {
       if (expectedDigest !== snapshot.integrity.digest) {
         return { ok: false, error: makeError('DIGEST_MISMATCH', '快照摘要不匹配，材料可能已损坏') };
       }
-      return { ok: true, kind: 'snapshot', snapshot: snapshot, preview: previewSnapshot(snapshot) };
+      return { ok: true, kind: 'snapshot', snapshot: decodedSnapshot, preview: previewSnapshot(decodedSnapshot) };
     }
     var data;
     try { data = JSON.parse(text); }
@@ -599,7 +794,7 @@ var BackupSnapshotModule = (function() {
     }
     var recordError = validateRecords(snapshot);
     if (recordError) throw recordError;
-    var output = cloneJson(snapshot);
+    var output = encodeSnapshotForWire(snapshot);
     output.integrity = output.integrity || {};
     output.integrity.algorithm = 'SHA-256';
     output.integrity.encoding = 'hex-lowercase';
@@ -614,6 +809,7 @@ var BackupSnapshotModule = (function() {
     HEADER: HEADER,
     FORMAT_VERSION: FORMAT_VERSION,
     KEY_POLICY_VERSION: KEY_POLICY_VERSION,
+    JSON_VALUE_UNDEFINED_ENCODING: JSON_VALUE_UNDEFINED_ENCODING,
     SNAPSHOT_MESSAGE: SNAPSHOT_MESSAGE,
     capture: capture,
     serialize: serialize,

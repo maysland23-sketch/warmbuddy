@@ -391,7 +391,7 @@ test('fails explicitly on key enumeration errors and lossy persistent values', a
   assert.equal(enumeration.result.error.code, 'ENUMERATION_FAILED');
 
   const unsupportedValue = await captureFixture({
-    localforage: makeLocalForage({ 'mm_cache_p1': { bad: undefined } }),
+    localforage: makeLocalForage({ 'mm_cache_p1': { bad: new Date('2026-12-04T00:00:00Z') } }),
     localStorage: makeLocalStorage({})
   });
   assert.equal(unsupportedValue.result.ok, false);
@@ -523,6 +523,143 @@ test('real global export entry creates a valid snapshot and never calls runtime 
   const inspected = await context.BackupSnapshotModule.inspect(exported.text);
   assert.equal(inspected.ok, true);
   assert.equal(context.invalidations, 0);
+});
+
+test('real export preserves fictional USM undefined fields with a reversible encoding', async () => {
+  const usm = {
+    id: 'usm-fixture-001',
+    rawDialogue: undefined,
+    optional: undefined,
+    nullable: null,
+    nested: {
+      absent: {},
+      presentUndefined: undefined,
+      nullable: null,
+      markerNamedFields: {
+        type: 'undefined',
+        value: 'business-value',
+        items: ['business-item']
+      }
+    },
+    entries: [undefined, null, { optional: undefined }]
+  };
+  const localforage = makeLocalForage({
+    'mm_cache_fixture': { usms: [usm] }
+  });
+  const localStorage = makeLocalStorage({});
+  const downloads = [];
+  const context = loadBackup({
+    localforage,
+    localStorage,
+    document: {
+      createElement(type) {
+        if (type !== 'a') throw new Error(`unexpected element: ${type}`);
+        return { click() { downloads.push(this); } };
+      }
+    },
+    URL: { createObjectURL() { return 'blob:undefined-fixture'; }, revokeObjectURL() {} }
+  });
+
+  const exported = await context.BackupModule.exportData();
+  assert.equal(exported.ok, true);
+  assert.equal(downloads.length, 1);
+  assert.equal(exported.filename.endsWith('.wb-snapshot'), true);
+
+  const inspected = await context.BackupSnapshotModule.inspect(exported.text);
+  assert.equal(inspected.ok, true);
+  const record = findRecord(inspected.snapshot, 'localforage', 'mm_cache_fixture');
+  assert.equal(record.encoding, 'json-value-undefined-v1');
+  assert.equal(Object.prototype.hasOwnProperty.call(record.value.usms[0], 'rawDialogue'), true);
+  assert.equal(record.value.usms[0].rawDialogue, undefined);
+  assert.equal(Object.prototype.hasOwnProperty.call(record.value.usms[0], 'optional'), true);
+  assert.equal(record.value.usms[0].optional, undefined);
+  assert.equal(record.value.usms[0].nullable, null);
+  assert.equal(Object.prototype.hasOwnProperty.call(record.value.usms[0].nested, 'presentUndefined'), true);
+  assert.equal(Object.prototype.hasOwnProperty.call(record.value.usms[0].nested.absent, 'optional'), false);
+  assert.equal(record.value.usms[0].entries[0], undefined);
+  assert.equal(0 in record.value.usms[0].entries, true);
+  assert.equal(record.value.usms[0].entries[1], null);
+  assert.equal(record.value.usms[0].entries[2].optional, undefined);
+  assert.equal(record.value.usms[0].nested.markerNamedFields.type, 'undefined');
+  assert.equal(record.value.usms[0].nested.markerNamedFields.value, 'business-value');
+  assert.equal(context.invalidations, 0);
+  assert.equal(localforage.calls.setItem.length, 0);
+  assert.equal(localforage.calls.removeItem.length, 0);
+  assert.equal(localStorage.calls.setItem.length, 0);
+  assert.equal(localStorage.calls.removeItem.length, 0);
+});
+
+test('new undefined encoding rejects tampering while old json-value snapshots remain readable', async () => {
+  const context = loadSnapshot();
+  const captured = await context.BackupSnapshotModule.capture({
+    localforage: makeLocalForage({ 'warmbuddy-store': { projects: [{ id: 'old-json' }] } }),
+    localStorage: makeLocalStorage({}),
+    idFactory: () => 'old-json-fixture',
+    clock: () => new Date('2026-12-04T00:00:00Z')
+  });
+  const oldText = await context.BackupSnapshotModule.serialize(captured.snapshot);
+  const oldInspected = await context.BackupSnapshotModule.inspect(oldText);
+  assert.equal(oldInspected.ok, true);
+  assert.equal(findRecord(oldInspected.snapshot, 'localforage', 'warmbuddy-store').encoding, 'json-value');
+
+  const undefinedCaptured = await context.BackupSnapshotModule.capture({
+    localforage: makeLocalForage({ 'mm_cache_fixture': { usms: [{ rawDialogue: undefined, marker: 'original' }] } }),
+    localStorage: makeLocalStorage({}),
+    idFactory: () => 'undefined-tamper-fixture',
+    clock: () => new Date('2026-12-04T00:00:00Z')
+  });
+  const undefinedText = await context.BackupSnapshotModule.serialize(undefinedCaptured.snapshot);
+  const lines = undefinedText.trimEnd().split('\n');
+  const body = JSON.parse(lines[1]);
+  const wireRecord = findRecord(body, 'localforage', 'mm_cache_fixture');
+  function tamperStringNode(node) {
+    if (node && node.type === 'string') {
+      node.value = 'tampered';
+      return true;
+    }
+    if (node && node.type === 'array') return node.items.some(tamperStringNode);
+    if (node && node.type === 'object') return node.properties.some(property => tamperStringNode(property[1]));
+    return false;
+  }
+  assert.equal(tamperStringNode(wireRecord.value), true);
+  const tampered = await context.BackupSnapshotModule.inspect(lines[0] + '\n' + JSON.stringify(body) + '\n');
+  assert.equal(tampered.ok, false);
+  assert.equal(tampered.error.code, 'DIGEST_MISMATCH');
+});
+
+test('extended encoding preserves sparse arrays, explicit undefined, and null', async () => {
+  const context = loadSnapshot();
+  const fixtures = [
+    { name: 'hole-only', value: { items: new Array(1) }, length: 1, holes: [0], undefinedIndexes: [], nullIndexes: [] },
+    { name: 'hole-and-null', value: { items: [, null] }, length: 2, holes: [0], undefinedIndexes: [], nullIndexes: [1] },
+    { name: 'undefined-and-null', value: { items: [undefined, null] }, length: 2, holes: [], undefinedIndexes: [0], nullIndexes: [1] }
+  ];
+
+  for (const fixture of fixtures) {
+    const captured = await context.BackupSnapshotModule.capture({
+      localforage: makeLocalForage({ 'mm_cache_fixture': fixture.value }),
+      localStorage: makeLocalStorage({}),
+      idFactory: () => 'sparse-array-' + fixture.name,
+      clock: () => new Date('2026-12-04T00:00:00Z')
+    });
+    assert.equal(captured.ok, true, fixture.name);
+    const text = await context.BackupSnapshotModule.serialize(captured.snapshot);
+    const inspected = await context.BackupSnapshotModule.inspect(text);
+    assert.equal(inspected.ok, true, fixture.name);
+    const record = findRecord(inspected.snapshot, 'localforage', 'mm_cache_fixture');
+    assert.equal(record.encoding, 'json-value-undefined-v1', fixture.name);
+    assert.equal(record.value.items.length, fixture.length, fixture.name);
+    for (const index of fixture.holes) {
+      assert.equal(Object.prototype.hasOwnProperty.call(record.value.items, index), false, fixture.name);
+    }
+    for (const index of fixture.undefinedIndexes) {
+      assert.equal(Object.prototype.hasOwnProperty.call(record.value.items, index), true, fixture.name);
+      assert.equal(record.value.items[index], undefined, fixture.name);
+    }
+    for (const index of fixture.nullIndexes) {
+      assert.equal(record.value.items[index], null, fixture.name);
+    }
+  }
 });
 
 test('real import entry previews new, legacy, and malformed files with zero business mutations and escaped text', async () => {
