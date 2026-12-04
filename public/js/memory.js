@@ -25,6 +25,8 @@
   var _memoryRevision = {}; // { [projectId]: { [memoryId]: number } }
   var _readGeneration = {}; // { [projectId]: number }; invalidates in-flight reads
   var _pendingSync = {};    // { [projectId]: { revision, all, ids: { [memoryId]: number } } }
+  var _ownershipConflicts = {}; // { [projectId]: { [memoryId]: { projectId, memoryId, status } } }
+  var _ownershipConflictNotices = {}; // { [projectId]: { key: sorted conflict IDs } }
   var _projectWriteChains = {}; // one ordered write lane per project
   var _deleteIntents = {};  // { [projectId]: { [memoryId]: token } }
   var _syncTimers = {};     // { [projectId]: timeoutId }
@@ -88,9 +90,11 @@
           _cache[projectId].lastMaintenance = cached.lastMaintenance || '';
           _cache[projectId].coreOverview = cached.coreOverview || null;
           _cache[projectId]._labelMigrationDone = cached._labelMigrationDone || false;
-          _memoryRevision[projectId] = cached._memoryRevision || {};
-          _pendingSync[projectId] = normalizePendingSync(cached._pendingSync, cached._mutationRevision || 0);
-          _mutationRevision[projectId] = cached._mutationRevision || _pendingSync[projectId].revision || 0;
+           _memoryRevision[projectId] = cached._memoryRevision || {};
+           _pendingSync[projectId] = normalizePendingSync(cached._pendingSync, cached._mutationRevision || 0);
+           _ownershipConflicts[projectId] = normalizeOwnershipConflicts(cached._ownershipConflicts, projectId);
+           _ownershipConflictNotices[projectId] = normalizeOwnershipConflictNotice(cached._ownershipConflictNotice);
+           _mutationRevision[projectId] = cached._mutationRevision || _pendingSync[projectId].revision || 0;
           _dirty[projectId] = hasPendingSync(projectId);
           _cache[projectId]._loaded = true;
         }
@@ -126,10 +130,11 @@
       var c = _cache[projectId];
       c.usms.forEach(function(u) { u.starred = true; if (u.decayFactor === undefined) u.decayFactor = 1; });
       // Cleanup: remove fully-decayed non-starred items, enforce cap
-      c.aems = c.aems.filter(function(m) { return m.starred || (m.decayFactor === undefined) || (m.decayFactor || 0) > 0; });
-      if (c.aems.length > AEM_CAP) c.aems.length = AEM_CAP;
-      c.usms = c.usms.filter(function(m) { return m.starred || (m.decayFactor === undefined) || (m.decayFactor || 0) > 0; });
-      if (c.usms.length > USM_CAP) c.usms.length = USM_CAP;
+      c.aems = c.aems.filter(function(m) { return hasOwnershipConflict(projectId, m.id) || m.starred || (m.decayFactor === undefined) || (m.decayFactor || 0) > 0; });
+      c.aems = trimLayerPreservingOwnershipConflicts(projectId, c.aems, AEM_CAP);
+      c.usms = c.usms.filter(function(m) { return hasOwnershipConflict(projectId, m.id) || m.starred || (m.decayFactor === undefined) || (m.decayFactor || 0) > 0; });
+      c.usms = trimLayerPreservingOwnershipConflicts(projectId, c.usms, USM_CAP);
+      c.dlbs = trimLayerPreservingOwnershipConflicts(projectId, c.dlbs, DLB_CAP);
 
       // 4. Rebuild search index
       _bm25[projectId] = { _dirty: true, _lastBuild: null, _docCount: 0, index: {} };
@@ -191,10 +196,9 @@
         // Decay-based eviction: remove fully-decayed (30d+) unstarred AEMs first.
         // This gives memories a natural lifecycle instead of silent hard-truncation.
         c.aems = c.aems.filter(function(m) {
-          return m.starred || (m.decayFactor === undefined) || (m.decayFactor || 0) > 0;
+          return hasOwnershipConflict(projectId, m.id) || m.starred || (m.decayFactor === undefined) || (m.decayFactor || 0) > 0;
         });
-        // Hard cap: keep newest 200
-        if (c.aems.length > AEM_CAP) c.aems.length = AEM_CAP;
+        c.aems = trimLayerPreservingOwnershipConflicts(projectId, c.aems, AEM_CAP);
       }
       _bm25[projectId] = rebuildBM25Sync(projectId);
       markDirty(projectId, aem.id);
@@ -219,11 +223,31 @@
         c.usms[idx] = usm;
       } else {
         c.usms.unshift(usm);
-        if (c.usms.length > USM_CAP) c.usms.length = USM_CAP;
+        c.usms = trimLayerPreservingOwnershipConflicts(projectId, c.usms, USM_CAP);
       }
       markDirty(projectId, usm.id);
       MemoryModule.save(projectId);
       return reportSyncFailure(projectId, MemoryModule.syncNow(projectId));
+    },
+
+    /**
+     * Add or replace a Diary/Litterbox memory through the shared mutation path.
+     * @param {string} projectId
+     * @param {Object} dlb
+     */
+    addDLB: function(projectId, dlb) {
+      if (!projectId || !dlb || !dlb.id) return Promise.resolve({ ok: false, reason: 'invalid memory' });
+      ensureCacheEntry(projectId);
+      var c = _cache[projectId];
+      var idx = findIndexById(c.dlbs, dlb.id);
+      if (idx >= 0) c.dlbs[idx] = dlb;
+      else c.dlbs.unshift(dlb);
+      c.dlbs = trimLayerPreservingOwnershipConflicts(projectId, c.dlbs, DLB_CAP);
+      _bm25[projectId] = rebuildBM25Sync(projectId);
+      markDirty(projectId, dlb.id);
+      return reportSyncFailure(projectId, MemoryModule.save(projectId).then(function() {
+        return { ok: true, projectId: projectId, id: dlb.id };
+      }));
     },
 
     /**
@@ -356,6 +380,16 @@
         userStarredMemories: filterOwnedMemories(c.usms, projectId),
         diaryAndLitterbox: filterOwnedMemories(c.dlbs, projectId)
       };
+    },
+
+    getOwnershipConflicts: function(projectId) {
+      ensureCacheEntry(projectId);
+      return cloneForStorage(_ownershipConflicts[projectId]);
+    },
+
+    getOwnershipConflictCount: function(projectId) {
+      ensureCacheEntry(projectId);
+      return Object.keys(_ownershipConflicts[projectId]).length;
     },
 
     /**
@@ -503,10 +537,10 @@
         });
       });
 
-      // Cap layers
-      if (c.aems.length > AEM_CAP) c.aems.length = AEM_CAP;
-      if (c.usms.length > USM_CAP) c.usms.length = USM_CAP;
-      if (c.dlbs.length > DLB_CAP) c.dlbs.length = DLB_CAP;
+      // Cap ordinary materials while retaining every pending ownership-conflict source.
+      c.aems = trimLayerPreservingOwnershipConflicts(projectId, c.aems, AEM_CAP);
+      c.usms = trimLayerPreservingOwnershipConflicts(projectId, c.usms, USM_CAP);
+      c.dlbs = trimLayerPreservingOwnershipConflicts(projectId, c.dlbs, DLB_CAP);
 
       // Import insights if newer
       if (data.derivedRelationalPatterns && data.derivedRelationalPatterns.lastDerived) {
@@ -1803,9 +1837,9 @@
         deriveTriggers: { aemSince: 0, usmSince: 0, lastWeekly: '' },
         lastMaintenance: '',
         coreOverview: null,
-        _labelMigrationDone: false,
-        _loaded: false,
-        _version: 1
+         _labelMigrationDone: false,
+         _loaded: false,
+         _version: 1
       };
     }
     if (!_dirty[projectId]) _dirty[projectId] = false;
@@ -1813,6 +1847,8 @@
     if (!_memoryRevision[projectId]) _memoryRevision[projectId] = {};
     if (_readGeneration[projectId] === undefined) _readGeneration[projectId] = 0;
     if (!_pendingSync[projectId]) _pendingSync[projectId] = normalizePendingSync(null, _mutationRevision[projectId]);
+    if (!_ownershipConflicts[projectId]) _ownershipConflicts[projectId] = {};
+    if (!_ownershipConflictNotices[projectId]) _ownershipConflictNotices[projectId] = { key: '' };
     if (!_deleteIntents[projectId]) _deleteIntents[projectId] = {};
   }
 
@@ -1842,6 +1878,38 @@
     };
   }
 
+  function normalizeOwnershipConflicts(value, projectId) {
+    var result = {};
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return result;
+    Object.keys(value).forEach(function(id) {
+      var item = value[id];
+      if (!item || typeof item !== 'object') return;
+      result[String(id)] = {
+        projectId: projectId,
+        memoryId: String(item.memoryId || id),
+        status: 'needs_review'
+      };
+    });
+    return result;
+  }
+
+  function normalizeOwnershipConflictNotice(value) {
+    return value && typeof value.key === 'string' ? { key: value.key } : { key: '' };
+  }
+
+  function trimLayerPreservingOwnershipConflicts(projectId, items, cap) {
+    var ordinaryCount = items.filter(function(item) { return !hasOwnershipConflict(projectId, item.id); }).length;
+    if (ordinaryCount <= cap) return items;
+    var trimmed = items.slice();
+    for (var index = trimmed.length - 1; index >= 0 && ordinaryCount > cap; index--) {
+      if (!hasOwnershipConflict(projectId, trimmed[index].id)) {
+        trimmed.splice(index, 1);
+        ordinaryCount--;
+      }
+    }
+    return trimmed;
+  }
+
   function hasPendingSync(projectId) {
     ensureCacheEntry(projectId);
     var pending = _pendingSync[projectId];
@@ -1851,7 +1919,38 @@
   function hasPendingMemory(projectId, memoryId) {
     ensureCacheEntry(projectId);
     var pending = _pendingSync[projectId];
-    return pending.all || Object.prototype.hasOwnProperty.call(pending.ids, String(memoryId));
+    return pending.all || Object.prototype.hasOwnProperty.call(pending.ids, String(memoryId)) || hasOwnershipConflict(projectId, memoryId);
+  }
+
+  function hasOwnershipConflict(projectId, memoryId) {
+    ensureCacheEntry(projectId);
+    return Object.prototype.hasOwnProperty.call(_ownershipConflicts[projectId], String(memoryId));
+  }
+
+  function markOwnershipConflicts(projectId, conflictIds) {
+    ensureCacheEntry(projectId);
+    var conflicts = _ownershipConflicts[projectId];
+    var pending = _pendingSync[projectId];
+    conflictIds.forEach(function(memoryId) {
+      var id = String(memoryId);
+      conflicts[id] = { projectId: projectId, memoryId: id, status: 'needs_review' };
+      if (!Object.prototype.hasOwnProperty.call(pending.ids, id)) pending.ids[id] = getMemoryRevision(projectId, id);
+    });
+    _dirty[projectId] = true;
+    if (projectId === AppCore.getStore().activeProject && typeof renderMemoryPanelBody === 'function') renderMemoryPanelBody();
+  }
+
+  function ownershipConflictSetKey(projectId) {
+    ensureCacheEntry(projectId);
+    return Object.keys(_ownershipConflicts[projectId]).sort().join('\u001f');
+  }
+
+  function shouldNotifyOwnershipConflict(projectId) {
+    ensureCacheEntry(projectId);
+    var key = ownershipConflictSetKey(projectId);
+    if (_ownershipConflictNotices[projectId].key === key) return false;
+    _ownershipConflictNotices[projectId] = { key: key };
+    return true;
   }
 
   function getMemoryRevision(projectId, memoryId) {
@@ -1989,9 +2088,11 @@
         evictedMessages: c.evictedMessages,
         deriveTriggers: c.deriveTriggers,
         lastMaintenance: c.lastMaintenance,
-        coreOverview: c.coreOverview,
-        _labelMigrationDone: c._labelMigrationDone,
-        _mutationRevision: _mutationRevision[projectId] || 0,
+         coreOverview: c.coreOverview,
+         _labelMigrationDone: c._labelMigrationDone,
+         _ownershipConflicts: cloneForStorage(_ownershipConflicts[projectId] || {}),
+         _ownershipConflictNotice: cloneForStorage(_ownershipConflictNotices[projectId] || { key: '' }),
+         _mutationRevision: _mutationRevision[projectId] || 0,
         _memoryRevision: cloneForStorage(_memoryRevision[projectId] || {}),
         _pendingSync: cloneForStorage(_pendingSync[projectId] || normalizePendingSync(null, 0)),
         _version: 1
@@ -2035,10 +2136,21 @@
 
   function reportSyncFailure(projectId, promise) {
     if (!promise || typeof promise.catch !== 'function') return Promise.resolve(promise);
-    return promise.catch(function(error) {
+    return promise.catch(async function(error) {
       console.warn('[MemoryModule] Supabase sync failed for project ' + projectId + ':', error.message);
+      var shouldNotifyConflict = error.code === 'MEMORY_PROJECT_CONFLICT' && Array.isArray(error.conflictIds)
+        ? shouldNotifyOwnershipConflict(projectId) : false;
+      if (shouldNotifyConflict) await persistCache(projectId);
       if (typeof UIModule !== 'undefined' && UIModule && typeof UIModule.toast === 'function') {
-        UIModule.toast('本地已保存，云端同步失败');
+        if (error.code === 'MEMORY_PROJECT_CONFLICT' && Array.isArray(error.conflictIds)) {
+          if (shouldNotifyConflict) {
+            UIModule.toast(error.partial
+              ? '正常记录已同步，另有' + error.conflictIds.length + '条记忆待核对'
+              : '有' + error.conflictIds.length + '条记忆待核对，未完成云端同步');
+          }
+        } else {
+          UIModule.toast('本地已保存，云端同步失败');
+        }
       }
       return { ok: false, error: error, projectId: projectId };
     });
@@ -2049,26 +2161,29 @@
     if (!c || !c._loaded) return { ok: false, reason: 'memory cache not loaded' };
     var revision = _mutationRevision[projectId] || 0;
 
-    var allMems = [];
+    var candidateMems = [];
+    function pushCandidate(memory) {
+      candidateMems.push(memory);
+    }
     c.aems.forEach(function(m) {
-      allMems.push({ id: m.id, content: m.summary || m.content || '', type: m.type || 'aem', layer: 'ai_emotional', starred: m.starred || false, metadata: slimMetadata(m) });
+      pushCandidate({ id: m.id, content: m.summary || m.content || '', type: m.type || 'aem', layer: 'ai_emotional', starred: m.starred || false, metadata: slimMetadata(m) });
     });
     c.usms.forEach(function(m) {
-      allMems.push({ id: m.id, content: m.summary || m.content || '', type: m.type || 'usm', layer: 'user_starred', starred: true, metadata: slimMetadata(m) });
+      pushCandidate({ id: m.id, content: m.summary || m.content || '', type: m.type || 'usm', layer: 'user_starred', starred: true, metadata: slimMetadata(m) });
     });
     c.dlbs.forEach(function(m) {
-      allMems.push({ id: m.id, content: m.summary || m.content || '', type: m.type || 'dlb', layer: 'diary_litter', starred: false, metadata: slimMetadata(m) });
+      pushCandidate({ id: m.id, content: m.summary || m.content || '', type: m.type || 'dlb', layer: 'diary_litter', starred: false, metadata: slimMetadata(m) });
     });
     // Long-term memories (proj.memories, type 'long_term') — sync to Supabase as a distinct layer
     var proj = AppCore.getProjectById(projectId);
     var ltms = (proj && proj.memories) ? proj.memories : [];
     ltms.forEach(function(m) {
-      allMems.push({ id: m.id, content: m.content || m.summary || '', type: 'long_term', layer: 'long_term', starred: m.starred || false, metadata: slimMetadata(m) });
+      pushCandidate({ id: m.id, content: m.content || m.summary || '', type: 'long_term', layer: 'long_term', starred: m.starred || false, metadata: slimMetadata(m) });
     });
 
     var seenIds = new Set();
-    for (var memoryIndex = 0; memoryIndex < allMems.length; memoryIndex++) {
-      var memoryId = String(allMems[memoryIndex].id);
+    for (var memoryIndex = 0; memoryIndex < candidateMems.length; memoryIndex++) {
+      var memoryId = String(candidateMems[memoryIndex].id);
       if (seenIds.has(memoryId)) {
         var duplicateError = new Error('memory sync contains duplicate IDs');
         duplicateError.code = 'DUPLICATE_MEMORY_ID';
@@ -2077,9 +2192,26 @@
       }
       seenIds.add(memoryId);
     }
+    var knownConflictIds = Object.keys(_ownershipConflicts[projectId] || {});
+    var allMems = candidateMems.filter(function(memory) {
+      return knownConflictIds.indexOf(String(memory.id)) === -1;
+    });
     var syncVersions = {};
     allMems.forEach(function(memory) { syncVersions[String(memory.id)] = getMemoryRevision(projectId, memory.id); });
     if (allMems.length === 0) {
+      if (knownConflictIds.length > 0) {
+        await persistCache(projectId);
+        throw memoryMutationError('MEMORY_PROJECT_CONFLICT', 'memory ownership conflict', 409, {
+          preflight: true,
+          conflictIds: knownConflictIds,
+          partial: false,
+          written: 0,
+          writtenIds: [],
+          failedIds: [],
+          uncertainIds: [],
+          pendingConflictCount: knownConflictIds.length
+        });
+      }
       if ((_mutationRevision[projectId] || 0) === revision) {
         _pendingSync[projectId].all = false;
         _pendingSync[projectId].ids = {};
@@ -2089,11 +2221,38 @@
       return { ok: true, count: 0, batches: 0 };
     }
 
-    var batches = [];
-    for (var start = 0; start < allMems.length; start += SYNC_BATCH_SIZE) {
-      batches.push(allMems.slice(start, start + SYNC_BATCH_SIZE));
+    function makeBatches(memories) {
+      var result = [];
+      for (var start = 0; start < memories.length; start += SYNC_BATCH_SIZE) {
+        result.push(memories.slice(start, start + SYNC_BATCH_SIZE));
+      }
+      return result;
     }
+    var batches = makeBatches(allMems);
     var completedIds = [];
+    var completedSet = {};
+    var confirmedIds = [];
+    var confirmedSet = {};
+    var writtenIds = [];
+    var writtenSet = {};
+    var detectedConflictIds = knownConflictIds.slice();
+    var conflictReplanUsed = false;
+    function appendIds(target, seen, ids) {
+      if (!Array.isArray(ids)) return;
+      ids.forEach(function(memoryId) {
+        var id = String(memoryId);
+        if (!seen[id]) {
+          seen[id] = true;
+          target.push(id);
+        }
+      });
+    }
+    function idsForPayload(ids, payload) {
+      if (!Array.isArray(ids)) return [];
+      var payloadSet = {};
+      payload.forEach(function(memory) { payloadSet[String(memory.id)] = true; });
+      return ids.map(String).filter(function(id) { return payloadSet[id]; });
+    }
     for (var batchIndex = 0; batchIndex < batches.length; batchIndex++) {
       var payloadMems = batches[batchIndex];
       var responseBody = null;
@@ -2106,31 +2265,61 @@
         });
         try { responseBody = await resp.json(); } catch (e) {}
       } catch (networkError) {
-        networkError.partial = completedIds.length > 0;
+        networkError.partial = confirmedIds.length > 0 || writtenIds.length > 0;
         networkError.completedBatches = batchIndex;
         networkError.totalBatches = batches.length;
         networkError.completedIds = completedIds.slice();
-        networkError.writtenIds = completedIds.slice();
+        networkError.confirmedIds = confirmedIds.slice();
+        networkError.writtenIds = writtenIds.slice();
         networkError.uncertainIds = payloadMems.map(function(memory) { return memory.id; });
         throw networkError;
       }
       if (!resp.ok) {
+        appendIds(confirmedIds, confirmedSet, idsForPayload(responseBody && responseBody.confirmedIds, payloadMems));
+        appendIds(writtenIds, writtenSet, idsForPayload(responseBody && responseBody.writtenIds, payloadMems));
+        var preflightIds = responseBody && responseBody.code === 'MEMORY_PROJECT_CONFLICT' && responseBody.preflight === true && Array.isArray(responseBody.conflictIds)
+          ? responseBody.conflictIds.map(String).filter(function(id) {
+            return payloadMems.some(function(memory) { return String(memory.id) === id; });
+          })
+          : [];
+        var newPreflightIds = preflightIds.filter(function(id) { return detectedConflictIds.indexOf(id) === -1; });
+        if (newPreflightIds.length > 0) {
+          markOwnershipConflicts(projectId, newPreflightIds);
+          detectedConflictIds = detectedConflictIds.concat(newPreflightIds);
+          await persistCache(projectId);
+          if (!conflictReplanUsed) {
+            conflictReplanUsed = true;
+            allMems = allMems.filter(function(memory) { return detectedConflictIds.indexOf(String(memory.id)) === -1; });
+            batches = makeBatches(allMems.filter(function(memory) { return !completedSet[String(memory.id)]; }));
+            batchIndex = -1;
+            continue;
+          }
+        }
         var syncError = new Error((responseBody && responseBody.error) || ('memory sync failed: ' + resp.status));
         syncError.status = resp.status;
         syncError.code = responseBody && responseBody.code;
         syncError.response = responseBody;
-        syncError.partial = Boolean(responseBody && responseBody.partial) || completedIds.length > 0 || Boolean(responseBody && responseBody.writtenIds && responseBody.writtenIds.length);
+        syncError.partial = Boolean(responseBody && responseBody.partial) || confirmedIds.length > 0 || writtenIds.length > 0;
         syncError.completedBatches = batchIndex;
         syncError.totalBatches = batches.length;
         syncError.completedIds = completedIds.slice();
-        syncError.writtenIds = completedIds.concat(responseBody && Array.isArray(responseBody.writtenIds) ? responseBody.writtenIds : []);
+        syncError.confirmedIds = confirmedIds.slice();
+        syncError.writtenIds = writtenIds.slice();
         syncError.uncertainIds = responseBody && Array.isArray(responseBody.uncertainIds)
           ? responseBody.uncertainIds.slice()
           : payloadMems.map(function(memory) { return memory.id; });
         if (responseBody && Array.isArray(responseBody.failedIds)) syncError.failedIds = responseBody.failedIds.slice();
+        if (preflightIds.length > 0) syncError.conflictIds = preflightIds;
         throw syncError;
       }
-      completedIds = completedIds.concat(payloadMems.map(function(memory) { return memory.id; }));
+      payloadMems.forEach(function(memory) {
+        completedIds.push(String(memory.id));
+        completedSet[String(memory.id)] = true;
+      });
+      var payloadIds = payloadMems.map(function(memory) { return String(memory.id); });
+      var responseConfirmedIds = idsForPayload(responseBody && responseBody.confirmedIds, payloadMems);
+      appendIds(confirmedIds, confirmedSet, responseConfirmedIds.length > 0 ? responseConfirmedIds : payloadIds);
+      appendIds(writtenIds, writtenSet, idsForPayload(responseBody && responseBody.writtenIds, payloadMems));
     }
 
     var currentRevision = _mutationRevision[projectId] || 0;
@@ -2140,6 +2329,7 @@
     for (var i = 0; i < allMems.length; i++) {
       var syncedMemory = allMems[i];
       var id = String(syncedMemory.id);
+      if (!confirmedSet[id]) continue;
       if (getMemoryRevision(projectId, id) !== syncVersions[id]) continue;
       if (_pendingSync[projectId].ids[id] === syncVersions[id]) delete _pendingSync[projectId].ids[id];
       var layer = syncedMemory.layer;
@@ -2159,6 +2349,20 @@
     _dirty[projectId] = stale || hasPendingSync(projectId);
     if (ltmTouched) AppCore.saveStore();
     await persistCache(projectId);
+    if (detectedConflictIds.length > 0) {
+      throw memoryMutationError('MEMORY_PROJECT_CONFLICT', 'memory ownership conflict', 409, {
+        preflight: true,
+        conflictIds: detectedConflictIds,
+        partial: confirmedIds.length > 0,
+        written: writtenIds.length,
+        writtenIds: writtenIds.slice(),
+        confirmedIds: confirmedIds.slice(),
+        completedIds: completedIds.slice(),
+        failedIds: [],
+        uncertainIds: [],
+        pendingConflictCount: detectedConflictIds.length
+      });
+    }
     return { ok: true, count: allMems.length, batches: batches.length, stale: stale, truncated: false };
   }
 
@@ -2238,6 +2442,7 @@
     var allMems = (c.aems || []).concat(c.usms || []).concat(c.dlbs || []);
     for (var i = 0; i < allMems.length; i++) {
       var mem = allMems[i];
+      if (!isMemorySourceAllowed(mem, projectId)) continue;
       var idxText = mem.summary || mem.content || '';
       if (mem.semanticKey) idxText += ' ' + mem.semanticKey;
       if (mem.semanticKeywords && mem.semanticKeywords.length) idxText += ' ' + mem.semanticKeywords.join(' ');
@@ -2327,6 +2532,10 @@
   }
 
   function isMemorySourceAllowed(mem, projectId) {
+    if (mem && hasOwnershipConflict(projectId, mem.id)) {
+      console.warn('[MemoryModule] ownership conflict pending; memory excluded');
+      return false;
+    }
     var sourceProjectId = declaredSourceProjectId(mem);
     if (!sourceProjectId || sourceProjectId === projectId) return true;
     console.warn('[MemoryModule] retrieval source conflict; memory excluded');

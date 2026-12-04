@@ -234,16 +234,20 @@ async function executeBatch(database, projectId, memories, validatedRows) {
   const rows = validatedRows || validateMemoryBatch(projectId, memories);
   const existingRows = await readExistingRows(database, rows.map(row => row.id));
   const foreignRows = findForeignRows(existingRows, projectId);
-  if (foreignRows.length > 0) throw ownershipConflict({ conflictCount: foreignRows.length });
+  if (foreignRows.length > 0) throw ownershipConflict({
+    preflight: true,
+    conflictCount: foreignRows.length,
+    conflictIds: foreignRows.map(row => row.id)
+  });
 
   const existingById = new Map(existingRows.map(row => [row.id, row]));
   const existingToUpdate = [];
   const newRows = [];
-  let skipped = 0;
+  const skippedIds = [];
   rows.forEach(row => {
     const existing = existingById.get(row.id);
     if (!existing) newRows.push(row);
-    else if (rowPayloadEqual(existing, row)) skipped++;
+    else if (rowPayloadEqual(existing, row)) skippedIds.push(row.id);
     else existingToUpdate.push(row);
   });
 
@@ -263,12 +267,13 @@ async function executeBatch(database, projectId, memories, validatedRows) {
         rechecked = await readExistingRows(database, rows.map(row => row.id));
       } catch (error) {
         throw new MemoryRouteError(500, 'MEMORY_BATCH_PARTIAL_FAILURE', 'memory batch recheck failed', {
-          partial: writtenIds.length > 0,
+          partial: writtenIds.length > 0 || skippedIds.length > 0,
           written: writtenIds.length,
           writtenIds,
+          confirmedIds: skippedIds.concat(writtenIds),
           failedIds: [],
           uncertainIds: newRows.map(row => row.id),
-          skipped,
+          skipped: skippedIds.length,
           recheckFailed: true
         });
       }
@@ -276,9 +281,10 @@ async function executeBatch(database, projectId, memories, validatedRows) {
       if (recheckedForeign.length > 0) {
         throw ownershipConflict({
           conflictCount: recheckedForeign.length,
-          partial: writtenIds.length > 0,
+          partial: writtenIds.length > 0 || skippedIds.length > 0,
           written: writtenIds.length,
           writtenIds,
+          confirmedIds: skippedIds.concat(writtenIds),
           failedIds: newRows.map(row => row.id),
           uncertainIds: []
         });
@@ -290,7 +296,7 @@ async function executeBatch(database, projectId, memories, validatedRows) {
         const existing = recheckedById.get(row.id);
         if (!existing) stillAbsentRows.push(row);
         else if (!rowPayloadEqual(existing, row)) sameOwnerRows.push(row);
-        else skipped++;
+        else skippedIds.push(row.id);
       });
       const retryUpdates = await performConditionalUpdates(database, projectId, sameOwnerRows);
       writtenIds = writtenIds.concat(retryUpdates.writtenIds);
@@ -313,14 +319,17 @@ async function executeBatch(database, projectId, memories, validatedRows) {
     const error = conflict ? ownershipConflict({ lostIds: failures.map(failure => failure.id) }) : new MemoryRouteError(500, 'MEMORY_BATCH_PARTIAL_FAILURE', 'memory batch write failed');
     const failedIds = failures.filter(failure => failure.outcome !== 'unknown').map(failure => failure.id);
     const uncertainIds = failures.filter(failure => failure.outcome === 'unknown').map(failure => failure.id);
+    const confirmedIds = skippedIds.concat(writtenIds);
     const insertFailures = failures.filter(failure => failure.source === 'insert');
     error.details = Object.assign({}, error.details, {
-      partial: writtenIds.length > 0,
+      partial: confirmedIds.length > 0,
       written: writtenIds.length,
       writtenIds,
+      confirmedIds,
       failedIds,
       uncertainIds,
-      skipped
+      skipped: skippedIds.length,
+      skippedIds
     });
     if (insertFailures.length > 0) {
       const hasUnknown = insertFailures.some(failure => failure.outcome === 'unknown');
@@ -335,7 +344,9 @@ async function executeBatch(database, projectId, memories, validatedRows) {
     count: rows.length,
     written: writtenIds.length,
     writtenIds,
-    skipped
+    confirmedIds: skippedIds.concat(writtenIds),
+    skipped: skippedIds.length,
+    skippedIds
   };
 }
 
@@ -343,7 +354,11 @@ async function executeReplacementSync(database, projectId, memories, validatedRo
   const rows = validatedRows || validateMemoryBatch(projectId, memories, { allowEmpty: true });
   const existingRows = await readExistingRows(database, rows.map(row => row.id));
   const foreignRows = findForeignRows(existingRows, projectId);
-  if (foreignRows.length > 0) throw ownershipConflict({ conflictCount: foreignRows.length });
+  if (foreignRows.length > 0) throw ownershipConflict({
+    preflight: true,
+    conflictCount: foreignRows.length,
+    conflictIds: foreignRows.map(row => row.id)
+  });
 
   const deleteResult = await database.from('memories').delete().eq('project_id', projectId);
   if (deleteResult.error) throw databaseError(deleteResult.error, deleteResult);

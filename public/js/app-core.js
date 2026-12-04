@@ -544,53 +544,9 @@ var AppCore = (function() {
       await loadMemoryFilesForAllProjects();
     }
 
-    // v2.4: Repair cross-project memory misplacement
-    await (function(){
-      var chatMap = {};
-      for (var i2 = 0; i2 < _store.projects.length; i2++) {
-        var p = _store.projects[i2];
-        for (var j2 = 0; j2 < (p.chats||[]).length; j2++) {
-          chatMap[p.chats[j2].id] = p.id;
-        }
-      }
-      var totalMoved = 0;
-      for (var i3 = 0; i3 < _store.projects.length; i3++) {
-        var proj2 = _store.projects[i3];
-        var cml2 = proj2.coreMemoryLayers;
-        if (!cml2) continue;
-        ['aiEmotionalMemories','userStarredMemories','diaryAndLitterbox'].forEach(function(layer){
-          var items = cml2[layer];
-          if (!items) return;
-          for (var k2 = items.length - 1; k2 >= 0; k2--) {
-            var item = items[k2];
-            var sc = item.sourceChatId || item.sourceWindowId || item.sourceWindow || '';
-            var owner = chatMap[sc];
-            if (owner && owner !== proj2.id) {
-              var target = _store.projects.find(function(x){return x.id===owner;});
-              if (target && target.coreMemoryLayers) {
-                var tcml = target.coreMemoryLayers;
-                if (!tcml[layer]) tcml[layer] = [];
-                if (!tcml[layer].some(function(m){return m.id===item.id;})) {
-                  tcml[layer].unshift(item);
-                }
-                items.splice(k2, 1);
-                totalMoved++;
-              }
-            }
-          }
-        });
-      }
-      if (totalMoved > 0) {
-        console.log('[repair] 跨项目修复: 移回 ' + totalMoved + ' 条记忆');
-      }
-      for (var pi = 0; pi < _store.projects.length; pi++) {
-        var tp = _store.projects[pi];
-        if (tp && tp.coreMemoryLayers) {
-          MemoryModule.save(tp.id);
-        }
-      }
-      saveStore();
-    })();
+    // v2.4: Cross-project auto-repair is intentionally disabled. Legacy records
+    // without reliable ownership evidence remain in place until an explicit
+    // owner is established; startup must not move, delete, or rewrite them.
 
     // v2.1: per-project derivedRelationalPatterns
     for (var i4 = 0; i4 < _store.projects.length; i4++) {

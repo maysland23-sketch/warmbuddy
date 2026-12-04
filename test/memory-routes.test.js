@@ -299,6 +299,26 @@ test('batch validation and known ownership conflicts happen before any write', a
   });
 });
 
+test('preflight ownership conflict reports only submitted conflict IDs', async () => {
+  const database = new FakeDatabase([
+    memoryRow('foreign-id', 'project-b'),
+    memoryRow('not-submitted', 'project-c')
+  ]);
+  await withApp(database, async app => {
+    const response = await app.request('POST', '/api/memories', {
+      projectId: 'project-a', memories: [{ id: 'foreign-id', content: 'fictional' }]
+    });
+    assert.equal(response.status, 409);
+    assert.equal(response.body.preflight, true);
+    assert.deepEqual(response.body.conflictIds, ['foreign-id']);
+    assert.equal(response.body.project_id, undefined);
+    assert.equal(response.body.metadata, undefined);
+    assert.equal(database.rows.get('foreign-id').project_id, 'project-b');
+    assert.equal(database.rows.get('not-submitted').project_id, 'project-c');
+    assert.equal(database.operations.filter(op => op.operation === 'insert' || op.operation === 'update').length, 0);
+  });
+});
+
 test('batch updates same-owner rows conditionally and skips unchanged rows', async () => {
   const unchanged = memoryRow('same', 'project-a', 'same content');
   const changed = memoryRow('changed', 'project-a', 'old content');

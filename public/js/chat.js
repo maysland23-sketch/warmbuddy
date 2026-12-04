@@ -2332,10 +2332,18 @@ var ChatModule = (function() {
     switch (cmd.type) {
       case 'litter': {
         var signals = [{ type: 'user_signal', detail: 'explicit /litter command' }];
-        var result = typeof generateLitterThought === 'function' ? await generateLitterThought(signals, userText) : null;
+        var owner = resolveChatOwner({
+          projectId: store.activeProject,
+          chatId: store.activeChat,
+          apiConfig: getActiveApiConfig()
+        });
+        var litterModule = AppCore.getModule('litterbox');
+        var result = litterModule && litterModule.generateForOwner
+          ? await litterModule.generateForOwner(signals, userText, owner)
+          : null;
         if (result) {
           if (!store.litterThoughts) store.litterThoughts = [];
-          var proj3 = getActiveProject(); var chat3 = getActiveChatObj();
+          var proj3 = owner.project; var chat3 = owner.chat;
           var winName = (proj3 && chat3) ? proj3.name + ' / ' + chat3.name : '';
           store.litterThoughts.unshift({
             id: 'lt' + AppCore.gid(''), content: result.content,
@@ -2343,10 +2351,13 @@ var ChatModule = (function() {
             trigger_type: 'user_signal',
             context_snapshot: userText.slice(0, 200),
             date: AppCore.fmtDate().iso, time: AppCore.nowTime(),
-            sourceChatId: store.activeChat, sourceWindow: winName,
+            sourceProjectId: owner.projectId, sourceChatId: owner.chatId, sourceWindow: winName,
             revealed: false
           });
           if (store.litterThoughts.length > 50) store.litterThoughts.length = 50;
+          if (litterModule && litterModule.syncToDiaryLitterboxLayer) {
+            await litterModule.syncToDiaryLitterboxLayer('litterbox', result.content, owner);
+          }
           return result.content;
         }
         return '猫砂盆居然是空的……';
@@ -3391,7 +3402,7 @@ var ChatModule = (function() {
       if (litterContent !== null) litterContent = litterContent.trim();
       var litterMod = AppCore.getModule('litterbox');
       if (litterMod && litterMod.ingestFromMainChat) {
-        litterMod.ingestFromMainChat(litterContent, litterType, chat);
+        litterMod.ingestFromMainChat(litterContent, litterType, chat, owner);
       }
     }
 
@@ -3557,7 +3568,7 @@ var ChatModule = (function() {
       renderProjectList();
     }
 
-    (AppCore.getModule('litterbox')||{}).trigger(userText, fullResponse);
+    (AppCore.getModule('litterbox')||{}).trigger(userText, fullResponse, owner);
     (AppCore.getModule('memory')||{}).applyForgettingCurve();
 
     chat.lastInteractionTime = new Date().toISOString();

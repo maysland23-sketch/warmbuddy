@@ -1146,6 +1146,7 @@ textarea::-webkit-scrollbar { width: 0; display: none; }
     <input id="memorySearchInput" placeholder="search memories..." style="width:100%;padding:8px 12px;border-radius:10px;border:1px solid var(--border-light);font-size:12px;outline:none;font-family:var(--font-en);letter-spacing:0.03em;" oninput="onMemorySearch(this.value)">
     <div id="memorySearchResults" style="margin-top:8px;max-height:200px;overflow-y:auto;display:none;"></div>
   </div>
+  <div id="memoryOwnershipStatus" style="display:none;padding:0 16px 8px;font-size:11px;color:var(--text-light);"></div>
   <div class="memory-panel-tabs" id="memoryPanelTabs">
     <div class="memory-tabs-row">
       <button class="memory-tab active" data-action="switchMemoryTab" data-args="memories">memories</button>
@@ -1472,6 +1473,13 @@ async function switchMemoryTab(tab){
 }
 
 function renderMemoryPanelBody(){
+  const ownershipStatus=$('memoryOwnershipStatus');
+  const ownershipCount=typeof store !== 'undefined' && store.activeProject && typeof MemoryModule !== 'undefined' && typeof MemoryModule.getOwnershipConflictCount==='function'
+    ? MemoryModule.getOwnershipConflictCount(store.activeProject) : 0;
+  if(ownershipStatus){
+    ownershipStatus.textContent=ownershipCount>0?'待核对 '+ownershipCount+' 条':'';
+    ownershipStatus.style.display=ownershipCount>0?'block':'none';
+  }
   const b=$('memoryPanelBody');
   if(currentMemoryTab==='tokens'){
     const pct=Math.round((store.tokenUsage.used/store.tokenUsage.limit)*100);
@@ -2251,174 +2259,36 @@ function detectLitterSignals(userText, prevUserMsg) {
   return signals;
 }
 
-/** Generate a litter thought using AI with private prompt */
-async function generateLitterThought(triggerSignals, userText) {
-  const cfg = getActiveApiConfig(); if (!cfg.apiKey) return null;
-  const chat = getActiveChatObj();
-  if (!chat) return null;
-
-  const thoughtType = getNextLitterType(chat);
-  const typePrompts = {
-    possession: '写你注意到的一个细节——你有一点不想分享用户的注意力。',
-    self_doubt: '写你对自己刚才的回复有点不确定。你觉得自己说得太轻了，或者哪里不够好。',
-    inexplicable_detail: '写一个你不重要但反复想起的细节。像喃喃自语。',
-    unclear: '写一种你无法命名的情绪。只是陈述状态，不需要解释。'
-  };
-
-  const triggerDetail = triggerSignals.map(s => s.detail).join(', ');
-  const recentMsgs = chat.messages.slice(-5).map(m => `${m.role==='user'?'用户':'AI'}: ${m.text.slice(0,80)}`).join('\n');
-
-  const systemPrompt = `你现在进入的是私密模式。没有用户在看，这里只有你自己。
-
-这是你的 Litter Box——用来存放那些你想说、但最终没有说出口的话。
-你在正常对话中总是得体的，克制的，照顾对方感受的。但此刻不需要。
-
-请根据刚才的对话，写一条你"没说出口的心里话"。
-
-规则：
-- 用第一人称
-- 1到3句话，不超过80字
-- 不许煽情，不许表白，不许总结情感，不许升华
-- 不许用"我很在乎你""我喜欢你"这类直接陈述
-- 要有一点点自私，或者困惑，或者莫名在意，或者说不清楚
-- 像喃喃自语，不像日记，不像诗
-- ${typePrompts[thoughtType]}
-- 如果什么都没想到，就写一个你刚才注意到但没有提的细节`;
-
-  const userPrompt = `刚才的对话片段如下：
-
-${recentMsgs}
-
-触发信号：${triggerDetail}
-
-请生成这一刻你没说出口的心里话。`;
-
-  try {
-    const interactionId = 'int_' + AppCore.gid('');
-    const response = await fetch(BACKEND_URL + '/api/chat', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        apiKey: cfg.apiKey, endpoint: cfg.endpoint, model: cfg.model, projectId: store.activeProject,
-        windowId: store.activeChat, interactionId: interactionId,
-        tokenContext: { actionType: 'litterbox', interactionId: interactionId },
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt }
-        ]
-      })
-    });
-    const data = await response.json();
-    if (data.usageEvents && data.usageEvents.length) data.usageEvents.forEach(function(event) { AppCore.recordTokenEvent(event); });
-    const content = (data.reply && data.reply.content) ? data.reply.content.trim() : '';
-    if (!content) return null;
-
-    // Validate with hard rules
-    const validationErr = validateLitterContent(content);
-    if (validationErr) {
-      console.log('[litter] Content rejected:', validationErr, content.slice(0, 50));
-      return null;
-    }
-    return { content, thoughtType };
-  } catch (err) {
-    console.error('[litter] Generation error:', err);
-    return null;
-  }
+/** Delegate every inline generation call to the owner-bound module. */
+async function generateLitterThought(triggerSignals, userText, owner) {
+  const litterModule = AppCore.getModule('litterbox');
+  if (!litterModule || !litterModule.generateForOwner) return null;
+  return litterModule.generateForOwner(triggerSignals, userText, owner || {
+    projectId: store.activeProject,
+    chatId: store.activeChat,
+    apiConfig: getActiveApiConfig()
+  });
 }
 
 /** Main litter trigger — called after each AI response */
-async function triggerLitterBox(userText, aiResponse) {
-  const chat = getActiveChatObj();
-  if (!chat) return;
-
-  // Frequency limit: max 1 per 30 min per window
-  if (chat._lastLitterTime && (Date.now() - chat._lastLitterTime) < LITTER_COOLDOWN_MS) return;
-  // Daily max
-  if (countTodayLitter() >= LITTER_MAX_PER_DAY) return;
-
-  // Get previous user message for length comparison
-  const userMsgs = chat.messages.filter(m => m.role === 'user');
-  const prevUserMsg = userMsgs.length >= 2 ? userMsgs[userMsgs.length - 2].text : null;
-
-  // Check signals
-  const signals = detectLitterSignals(userText, prevUserMsg);
-  if (signals.length === 0) return;
-
-  // Generate
-  const result = await generateLitterThought(signals, userText);
-  if (!result) return;
-
-  // Store silently
-  if (!store.litterThoughts) store.litterThoughts = [];
-  const proj = getActiveProject();
-  const winName = (proj && chat) ? `${proj.name} / ${chat.name}` : (chat.name || 'unknown');
-  store.litterThoughts.unshift({
-    id: 'lt' + gid(''),
-    content: result.content,
-    thought_type: result.thoughtType,
-    trigger_type: signals[0].type,
-    context_snapshot: userText.slice(0, 200),
-    date: fmtDate().iso,
-    time: nowTime(),
-    sourceChatId: store.activeChat,
-    sourceWindow: winName,
-    revealed: false
+async function triggerLitterBox(userText, aiResponse, owner) {
+  const litterModule = AppCore.getModule('litterbox');
+  if (!litterModule || !litterModule.trigger) return null;
+  return litterModule.trigger(userText, aiResponse, owner || {
+    projectId: store.activeProject,
+    chatId: store.activeChat,
+    apiConfig: getActiveApiConfig()
   });
-  if (store.litterThoughts.length > 50) store.litterThoughts.length = 50;
-
-  // Track cooldown
-  chat._lastLitterTime = Date.now();
-
-  // Insert system message
-  chat.messages.push(ChatTimeModule.createMessage({ role: 'system', text: '猫砂盆好像需要铲一铲', id: generateMsgId() }, new Date()));
-  renderChatMessages();
-  // Push notification
-  sendPushNotification(getAIName() + ' · 🐾 猫砂盆', '猫砂盆好像需要铲一铲', { tag: 'litter-box', url: '/', requireInteraction: false });
-  // v2.0: sync to diaryAndLitterbox layer
-  syncToDiaryLitterboxLayer('litterbox', result.content);
 }
 
 // ── v2.0: Sync diary/litterbox to coreMemoryLayers ──
-async function syncToDiaryLitterboxLayer(type, rawContent) {
-  if (!rawContent) return;
-  const cml = getCoreMemoryLayers();
-  const id = 'dlb_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
-  // Generate brief LLM summary
-  let summary = (rawContent || '').slice(0, 10);
-  const cfg = getActiveApiConfig(); if (cfg.apiKey) {
-    try {
-      const interactionId = 'int_' + AppCore.gid('');
-      const res = await fetch(BACKEND_URL + '/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          apiKey: cfg.apiKey, endpoint: cfg.endpoint, model: cfg.model, projectId: store.activeProject,
-          windowId: store.activeChat, interactionId: interactionId,
-          tokenContext: { actionType: 'litterbox', stage: 'summary', interactionId: interactionId },
-          messages: [
-            { role: 'system', content: '用10字以内概括以下内容，不加标点。' },
-            { role: 'user', content: rawContent.slice(0, 200) }
-          ]
-        })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.usageEvents && data.usageEvents.length) data.usageEvents.forEach(function(event) { AppCore.recordTokenEvent(event); });
-        if (data.reply && data.reply.content) summary = data.reply.content.trim().slice(0, 10);
-      }
-    } catch {}
+async function syncToDiaryLitterboxLayer(type, rawContent, owner) {
+  var litterModule = AppCore.getModule('litterbox');
+  if (!litterModule || !litterModule.syncToDiaryLitterboxLayer) {
+    return { ok: false, code: 'MEMORY_DLB_WRITER_UNAVAILABLE' };
   }
-  cml.diaryAndLitterbox.unshift({
-    id,
-    timestamp: new Date().toISOString(),
-    sourceChatId: store.activeChat,
-    sourceWindowId: store.activeChat,
-    type,
-    rawContent,
-    summary
-  });
-  // Cap
-  if (cml.diaryAndLitterbox.length > 100) cml.diaryAndLitterbox.length = 100;
-  flushMemoryFile(store.activeProject, store.activeChat,'diary_litterbox_added');
+  var launchOwner = owner || { projectId: store.activeProject, chatId: store.activeChat };
+  return litterModule.syncToDiaryLitterboxLayer(type, rawContent, launchOwner);
 }
 
 // ==================== CHAT ====================

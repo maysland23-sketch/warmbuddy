@@ -51,11 +51,45 @@ var LitterBoxModule = (function() {
     return signals;
   }
 
-  async function generateLitterThought(triggerSignals, userText) {
+  function snapshotApiConfig(config) {
+    if (!config || typeof config !== 'object') return null;
+    return {
+      apiKey: typeof config.apiKey === 'string' ? config.apiKey : '',
+      endpoint: typeof config.endpoint === 'string' ? config.endpoint : '',
+      model: typeof config.model === 'string' ? config.model : '',
+      enabled: config.enabled !== false
+    };
+  }
+
+  function captureOwner(owner) {
     var store = AppCore.getStore();
-    var cfg = AppCore.getActiveApiConfig(); if (!cfg || !cfg.apiKey) return null;
-    var chat = AppCore.getActiveChatObj();
-    if (!chat) return null;
+    owner = owner || {};
+    var projectId = typeof owner.projectId === 'string' && owner.projectId ? owner.projectId : store.activeProject;
+    var chatId = typeof owner.chatId === 'string' && owner.chatId ? owner.chatId : store.activeChat;
+    if (typeof projectId !== 'string' || !projectId || typeof chatId !== 'string' || !chatId) return null;
+    var project = AppCore.getProjectById(projectId);
+    var chat = project && Array.isArray(project.chats) ? project.chats.find(function(item) { return item.id === chatId; }) : null;
+    if (!project || !chat) return null;
+    return {
+      projectId: projectId,
+      chatId: chatId,
+      project: project,
+      chat: chat,
+      apiConfig: snapshotApiConfig(owner.apiConfig || project.apiConfig)
+    };
+  }
+
+  function ownerStillAvailable(owner) {
+    if (!owner) return false;
+    var currentProject = AppCore.getProjectById(owner.projectId);
+    return !!(currentProject && Array.isArray(currentProject.chats) && currentProject.chats.some(function(chat) { return chat.id === owner.chatId; }));
+  }
+
+  async function generateLitterThought(triggerSignals, userText, owner) {
+    var ownerSnapshot = captureOwner(owner);
+    var cfg = ownerSnapshot && ownerSnapshot.apiConfig;
+    if (!ownerSnapshot || !cfg || !cfg.apiKey) return null;
+    var chat = ownerSnapshot.chat;
 
     var thoughtType = getNextLitterType(chat);
     var typePrompts = {
@@ -78,7 +112,7 @@ var LitterBoxModule = (function() {
     try {
       var response = await fetch(AppCore.BACKEND_URL + '/api/chat', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ apiKey: cfg.apiKey, endpoint: cfg.endpoint, model: cfg.model, projectId: store.activeProject, windowId: store.activeChat, interactionId: interactionId,
+        body: JSON.stringify({ apiKey: cfg.apiKey, endpoint: cfg.endpoint, model: cfg.model, projectId: ownerSnapshot.projectId, windowId: ownerSnapshot.chatId, interactionId: interactionId,
           tokenContext: { actionType: 'litterbox', interactionId: interactionId },
           messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: userPrompt }] })
       });
@@ -97,19 +131,19 @@ var LitterBoxModule = (function() {
     }
   }
 
-  async function syncToDiaryLitterboxLayer(type, rawContent) {
-    var store = AppCore.getStore();
-    if (!rawContent) return;
-    var cml = MemoryModule.getCML(store.activeProject);
+  async function syncToDiaryLitterboxLayer(type, rawContent, owner) {
+    if (!rawContent) return { ok: false, reason: 'empty content' };
+    var ownerSnapshot = captureOwner(owner);
+    if (!ownerSnapshot || !ownerStillAvailable(ownerSnapshot)) return { ok: false, code: 'MEMORY_OWNER_UNAVAILABLE' };
     var id = 'dlb_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
     var summary = (rawContent || '').slice(0, 10);
-    var cfg = AppCore.getActiveApiConfig();
+    var cfg = ownerSnapshot.apiConfig;
     if (cfg && cfg.apiKey) {
       try {
         var interactionId = 'int_' + AppCore.gid('');
         var res = await fetch(AppCore.BACKEND_URL + '/api/chat', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ apiKey: cfg.apiKey, endpoint: cfg.endpoint, model: cfg.model, projectId: store.activeProject, windowId: store.activeChat, interactionId: interactionId,
+          body: JSON.stringify({ apiKey: cfg.apiKey, endpoint: cfg.endpoint, model: cfg.model, projectId: ownerSnapshot.projectId, windowId: ownerSnapshot.chatId, interactionId: interactionId,
             tokenContext: { actionType: 'litterbox', stage: 'summary', interactionId: interactionId },
             messages: [{ role: 'system', content: '用10字以内概括以下内容，不加标点。' }, { role: 'user', content: rawContent.slice(0, 200) }] })
         });
@@ -120,9 +154,19 @@ var LitterBoxModule = (function() {
         }
       } catch (e) {}
     }
-    cml.diaryAndLitterbox.unshift({ id: id, timestamp: new Date().toISOString(), sourceChatId: store.activeChat, sourceWindowId: store.activeChat, type: type, rawContent: rawContent, summary: summary });
-    if (cml.diaryAndLitterbox.length > 100) cml.diaryAndLitterbox.length = 100;
-    MemoryModule.save(store.activeProject);
+    if (!ownerStillAvailable(ownerSnapshot)) return { ok: false, code: 'MEMORY_OWNER_UNAVAILABLE' };
+    var row = {
+      id: id,
+      timestamp: new Date().toISOString(),
+      sourceProjectId: ownerSnapshot.projectId,
+      sourceChatId: ownerSnapshot.chatId,
+      sourceWindowId: ownerSnapshot.chatId,
+      type: type,
+      rawContent: rawContent,
+      summary: summary
+    };
+    if (!MemoryModule.addDLB) return { ok: false, code: 'MEMORY_DLB_WRITER_UNAVAILABLE' };
+    return MemoryModule.addDLB(ownerSnapshot.projectId, row);
   }
 
   function getChatDisplayName(chatId) {
@@ -142,11 +186,22 @@ var LitterBoxModule = (function() {
       // No special init needed — triggered by chat.js
     },
 
+    syncToDiaryLitterboxLayer: syncToDiaryLitterboxLayer,
+
+    /** Generate only for command callers that render the result themselves. */
+    generateForOwner: async function(triggerSignals, userText, owner) {
+      var ownerSnapshot = captureOwner(owner);
+      if (!ownerSnapshot) return null;
+      var result = await generateLitterThought(triggerSignals, userText, ownerSnapshot);
+      return result && ownerStillAvailable(ownerSnapshot) ? result : null;
+    },
+
     /** Main entry point — called after each AI response */
-    trigger: async function(userText, aiResponse) {
+    trigger: async function(userText, aiResponse, owner) {
+      var ownerSnapshot = captureOwner(owner);
+      if (!ownerSnapshot) return { ok: false, code: 'MEMORY_OWNER_UNAVAILABLE' };
       var store = AppCore.getStore();
-      var chat = AppCore.getActiveChatObj();
-      if (!chat) return;
+      var chat = ownerSnapshot.chat;
 
       if (chat._lastLitterTime && (Date.now() - chat._lastLitterTime) < LITTER_COOLDOWN_MS) return;
       if (countTodayLitter() >= LITTER_MAX_PER_DAY) return;
@@ -157,11 +212,12 @@ var LitterBoxModule = (function() {
       var signals = detectLitterSignals(userText, prevUserMsg);
       if (signals.length === 0) return;
 
-      var result = await generateLitterThought(signals, userText);
+      var result = await generateLitterThought(signals, userText, ownerSnapshot);
       if (!result) return;
+      if (!ownerStillAvailable(ownerSnapshot)) return { ok: false, code: 'MEMORY_OWNER_UNAVAILABLE' };
 
       if (!store.litterThoughts) store.litterThoughts = [];
-      var proj = AppCore.getActiveProject();
+      var proj = ownerSnapshot.project;
       var winName = (proj && chat) ? proj.name + ' / ' + chat.name : (chat.name || 'unknown');
       store.litterThoughts.unshift({
         id: 'lt' + AppCore.gid(''),
@@ -171,7 +227,8 @@ var LitterBoxModule = (function() {
         context_snapshot: userText.slice(0, 200),
         date: AppCore.fmtDate().iso,
         time: AppCore.nowTime(),
-        sourceChatId: store.activeChat,
+        sourceProjectId: ownerSnapshot.projectId,
+        sourceChatId: ownerSnapshot.chatId,
         sourceWindow: winName,
         revealed: false
       });
@@ -187,21 +244,23 @@ var LitterBoxModule = (function() {
         var aiName = (proj && proj.aiName) ? proj.aiName : 'warmbuddy';
         sendPushNotification(aiName + ' · 🐾 猫砂盆', '猫砂盆好像需要铲一铲', { tag: 'litter-box', url: '/', requireInteraction: false });
       }
-      syncToDiaryLitterboxLayer('litterbox', result.content);
+      return syncToDiaryLitterboxLayer('litterbox', result.content, ownerSnapshot);
     },
 
     /** Main-chat write path — AI outputs <!--LITTER:type-->...<!--/LITTER--> directly in chat.
      *  No 30min cooldown; reuses the daily 5-item cap; does NOT touch _lastLitterTime. */
     ingestFromMainChat: function(content, type, chat, owner) {
-      owner = owner || {};
+      var ownerSnapshot = captureOwner(owner);
+      if (!ownerSnapshot) return Promise.resolve({ ok: false, code: 'MEMORY_OWNER_UNAVAILABLE' });
       var store = AppCore.getStore();
       if (!content || !content.trim()) return false;
       if (countTodayLitter() >= LITTER_MAX_PER_DAY) return false;
       var validationErr = validateLitterContent(content);
       if (validationErr) { console.log('[litter] Main-chat content rejected:', validationErr, content.slice(0, 50)); return false; }
       if (!store.litterThoughts) store.litterThoughts = [];
-      var proj = AppCore.getStore().projects.find(function(item) { return item.id === (owner.projectId || AppCore.getStore().activeProject); });
-      var winName = (proj && chat) ? proj.name + ' / ' + chat.name : (chat && chat.name ? chat.name : 'unknown');
+      var proj = ownerSnapshot.project;
+      var ownerChat = ownerSnapshot.chat;
+      var winName = (proj && ownerChat) ? proj.name + ' / ' + ownerChat.name : (ownerChat && ownerChat.name ? ownerChat.name : 'unknown');
       var thoughtType = (type && type.trim()) ? type.trim().slice(0, 4) : 'unclear';
       store.litterThoughts.unshift({
         id: 'lt' + AppCore.gid(''),
@@ -211,16 +270,16 @@ var LitterBoxModule = (function() {
         context_snapshot: '',
         date: AppCore.fmtDate().iso,
         time: AppCore.nowTime(),
-        sourceChatId: owner.chatId || store.activeChat,
+        sourceProjectId: ownerSnapshot.projectId,
+        sourceChatId: ownerSnapshot.chatId,
         sourceWindow: winName,
         revealed: false
       });
       if (store.litterThoughts.length > 50) store.litterThoughts.length = 50;
-      if (chat) {
-        chat.messages.push(ChatTimeModule.createMessage({ role: 'system', text: '猫砂盆好像需要铲一铲', id: AppCore.generateMsgId() }, new Date()));
+      if (ownerChat) {
+        ownerChat.messages.push(ChatTimeModule.createMessage({ role: 'system', text: '猫砂盆好像需要铲一铲', id: AppCore.generateMsgId() }, new Date()));
       }
-      syncToDiaryLitterboxLayer('litterbox', content.trim());
-      return true;
+      return syncToDiaryLitterboxLayer('litterbox', content.trim(), ownerSnapshot);
     },
 
     /** Render litter box icon on home page */

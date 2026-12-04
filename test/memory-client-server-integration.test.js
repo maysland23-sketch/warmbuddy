@@ -270,3 +270,52 @@ test('cloud content fallback survives serialized cache reinitialization without 
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('actual client and router distinguish confirmed unchanged rows from actual writes beside a conflict', async () => {
+  const database = new MemoryDatabase();
+  database.rows.set('unchanged-a', {
+    id: 'unchanged-a', project_id: 'project-a', content: 'same content', type: 'usm',
+    layer: 'user_starred', starred: true, metadata: { summary: 'same content', metadata: { source: 'fictional' } }
+  });
+  database.rows.set('foreign-c', {
+    id: 'foreign-c', project_id: 'project-b', content: 'foreign content', type: 'usm',
+    layer: 'user_starred', starred: true, metadata: {}
+  });
+  const app = express();
+  app.use(express.json());
+  app.use(createMemoryRouter({ database }));
+  const server = http.createServer(app);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+
+  try {
+    const client = makeClient({ baseUrl: `http://127.0.0.1:${port}`, localValues: {} });
+    client.AppCore.getStore().projects = [{ id: 'project-a', name: 'project-a', memories: [], chats: [] }];
+    client.MemoryModule._cache['project-a'] = {
+      aems: [],
+      usms: [
+        { id: 'unchanged-a', summary: 'same content', starred: true, metadata: { source: 'fictional' } },
+        { id: 'foreign-c', summary: 'foreign content', starred: true }
+      ],
+      dlbs: [], derivedPatterns: {}, personalityProfiles: {}, reflections: [], affectGraph: { edges: {} },
+      evictedMessages: [], deriveTriggers: {}, lastMaintenance: '', coreOverview: null,
+      _labelMigrationDone: true, _loaded: true
+    };
+
+    await assert.rejects(client.MemoryModule.syncNow('project-a'), error => {
+      assert.equal(error.code, 'MEMORY_PROJECT_CONFLICT');
+      assert.equal(error.partial, true);
+      assert.deepEqual(Array.from(error.confirmedIds), ['unchanged-a']);
+      assert.deepEqual(Array.from(error.completedIds), ['unchanged-a']);
+      assert.deepEqual(Array.from(error.writtenIds), []);
+      assert.deepEqual(Array.from(error.conflictIds), ['foreign-c']);
+      return true;
+    });
+    assert.equal(database.rows.get('unchanged-a').content, 'same content');
+    assert.equal(database.operations.filter(operation => operation.operation === 'update').length, 0);
+    assert.equal(client.MemoryModule._pendingSync['project-a'].ids['unchanged-a'], undefined);
+    assert.equal(client.MemoryModule._pendingSync['project-a'].ids['foreign-c'] !== undefined, true);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
