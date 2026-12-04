@@ -121,6 +121,94 @@ function loadChatAndArtifacts(options) {
   return harness;
 }
 
+function extractPromptMarker(prompt, markerName) {
+  const match = prompt.match(new RegExp('<!--' + markerName + '\\{[\\s\\S]*?\\}-->'));
+  assert.ok(match, `expected complete ${markerName} example in built-in prompt`);
+  return match[0];
+}
+
+function assertPromptContract(prompt) {
+  for (const requirement of [
+    'summary 必填且非空，用第一人称“我”开头叙述这一刻，不做第三人称客观总结，最多 100 个字符',
+    'note 可选，填写时用 1-2 句话，以 ★ 开头，是未对她说出口的真实感受，最多 200 个字符',
+    'keywords 可选，必须是字符串数组，建议填写 2-3 个主题关键词，每个不超过 5 个字符',
+    'REFLECT/MEMORY 标记必须位于所有正常内容之后',
+    '如果使用 [[BUBBLE]] 分泡，只在最后一个气泡末尾追加一次，不要在每个气泡重复',
+    'REFLECT/MEMORY 标记不得放进 Markdown 代码块、引用、artifact/HTML 内容或被引用的消息文本中',
+    '情绪标签候选（仅供参考，不是枚举限制）：AI（你）：被触动|想追问没问|克制后反弹|放松|警觉|平静在场|安心|落空|感伤|心动|骄傲|担心；用户（她）：脆弱|调皮|疲惫|兴奋|回避|坦诚|平静在场|依赖|骄傲|低落'
+  ]) {
+    assert.ok(prompt.includes(requirement), `built-in prompt is missing: ${requirement}`);
+  }
+}
+
+test('built-in runtime and legacy prompt examples are accepted by the current parser', () => {
+  const { context } = loadChat();
+  const legacySource = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+  const legacyPrompt = legacySource.match(/const SYSTEM_PROMPT_STATIC = `([\s\S]*?)`;/);
+  assert.ok(legacyPrompt, 'expected legacy SYSTEM_PROMPT_STATIC source');
+  const expectedReflection = {
+    ai_affect_label: '被触动',
+    ai_affect_intensity: 8,
+    user_affect_label: '坦诚',
+    user_affect_intensity: 6,
+    signal_source: '她明确说出今天的担心'
+  };
+  const expectedMemory = {
+    summary: '我记住了她终于说出担心的这一刻',
+    internalNote: '★ 我想陪她把这件事慢慢说完',
+    keywords: ['坦诚', '陪伴', '担心']
+  };
+
+  for (const prompt of [context.ChatModule.getSystemPromptStatic(), legacyPrompt[1]]) {
+    assertPromptContract(prompt);
+    const reflectMarker = extractPromptMarker(prompt, 'REFLECT');
+    const memoryMarker = extractPromptMarker(prompt, 'MEMORY');
+    const controls = context.ChatModule.parseResponseControls(`虚构回复\n${reflectMarker}\n${memoryMarker}`);
+
+    assert.deepEqual(plain(controls.reflection.value), expectedReflection);
+    assert.equal(controls.memories.length, 1);
+    assert.deepEqual(plain(controls.memories[0].value), expectedMemory);
+    assert.ok(controls.reflection.index < controls.memories[0].index);
+  }
+});
+
+test('ordinary and Claude requests receive the built-in reflection prompt', async () => {
+  const ordinaryChat = { id: 'ordinary-chat', name: '虚构普通聊天', messages: [], artifacts: [], aiSettings: { webSearch: false }, sharedMemoryIds: [], chatTokens: 0 };
+  const claudeChat = { id: 'claude-chat', name: '虚构 Claude 聊天', messages: [], artifacts: [], aiSettings: { webSearch: false }, sharedMemoryIds: [], chatTokens: 0 };
+  const store = {
+    activeProject: 'ordinary-project', activeChat: 'ordinary-chat', projects: [
+      { id: 'ordinary-project', name: '虚构普通项目', aiName: 'Luna', memories: [], apiConfig: { apiKey: 'ordinary-key', endpoint: 'ordinary-endpoint', model: 'ordinary-model' }, chats: [ordinaryChat] },
+      { id: 'claude-code-test', name: '虚构 Claude 项目', aiName: 'Claude', memories: [], apiConfig: { apiKey: 'claude-key', endpoint: 'claude-endpoint', model: 'claude-model' }, chats: [claudeChat] }
+    ],
+    diaries: [], diaryDeliveries: [], todos: [], books: [], memorySystem: { reflections: [], reflectionMax: 50, affectGraph: { edges: {} } }
+  };
+  const requests = [];
+  const harness = loadChat({
+    store,
+    modules: {
+      memory: { unifiedSearch: () => [], getCoreOverview: () => null, getReflections: () => [], searchByAffect: () => [], getCML: () => ({}), applyForgettingCurve() {} },
+      sync: { syncProjectConfigToBackend() {}, scheduleMessageSync() {} },
+      litterbox: { trigger() {} }
+    },
+    fetchImpl: async (url, options) => {
+      requests.push({ url, body: JSON.parse(options.body) });
+      return streamResponse('虚构回复');
+    }
+  });
+
+  await harness.context.ChatModule.triggerAIResponse(ordinaryChat, '虚构普通消息', null, { projectId: 'ordinary-project', chatId: 'ordinary-chat' });
+  await harness.context.ChatModule.triggerAIResponse(claudeChat, '虚构 Claude 消息', null, { projectId: 'claude-code-test', chatId: 'claude-chat' });
+
+  assert.deepEqual(requests.map(request => request.url), ['https://backend.test/api/chat/stream', 'https://backend.test/api/agent/stream']);
+  for (const request of requests) {
+    assertPromptContract(request.body.messages[0].content);
+    assert.match(request.body.messages[0].content, /完整 JSON/);
+    assert.match(request.body.messages[0].content, /ai_affect_label/);
+    assert.match(request.body.messages[0].content, /<!--REFLECT\{"ai_affect_label":"被触动"/);
+    assert.match(request.body.messages[0].content, /<!--MEMORY\{"summary":"我记住了她终于说出担心的这一刻"/);
+  }
+});
+
 test('rejects malformed REFLECT instead of inventing defaults or deleting text', () => {
   const { context } = loadChat();
   const input = `前文 <!--REFLECT{"ai_affect_label":"安心",}--> 后文🙂`;

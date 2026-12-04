@@ -2,6 +2,22 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
+const codexSource = fs.readFileSync('public/js/codex.js', 'utf8');
+const codexReceiptContract = require('../public/js/codex-receipt-contract');
+
+function assertPromptContract(prompt) {
+  for (const requirement of [
+    'summary 必填且非空，用第一人称“我”开头叙述这一刻，不做第三人称客观总结，最多 100 个字符',
+    'note 可选，填写时用 1-2 句话，以 ★ 开头，是未对她说出口的真实感受，最多 200 个字符',
+    'keywords 可选，必须是字符串数组，建议填写 2-3 个主题关键词，每个不超过 5 个字符',
+    'REFLECT/MEMORY 标记必须位于所有正常内容之后',
+    '如果使用 [[BUBBLE]] 分泡，只在最后一个气泡末尾追加一次，不要在每个气泡重复',
+    'REFLECT/MEMORY 标记不得放进 Markdown 代码块、引用、artifact/HTML 内容或被引用的消息文本中',
+    '情绪标签候选（仅供参考，不是枚举限制）：AI（你）：被触动|想追问没问|克制后反弹|放松|警觉|平静在场|安心|落空|感伤|心动|骄傲|担心；用户（她）：脆弱|调皮|疲惫|兴奋|回避|坦诚|平静在场|依赖|骄傲|低落'
+  ]) {
+    assert.ok(prompt.includes(requirement), `built-in prompt is missing: ${requirement}`);
+  }
+}
 
 function loadChat(store, options = {}) {
   const source = fs.readFileSync('public/js/chat.js', 'utf8');
@@ -72,6 +88,57 @@ function makeStore() {
   };
 }
 
+function sseResponse(events) {
+  const chunks = events.map(event => new TextEncoder().encode(event));
+  let index = 0;
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: name => name.toLowerCase() === 'content-type' ? 'text/event-stream' : null },
+    body: {
+      getReader() {
+        return {
+          async read() {
+            if (index >= chunks.length) return { done: true };
+            return { done: false, value: chunks[index++] };
+          },
+          async cancel() {}
+        };
+      }
+    }
+  };
+}
+
+function loadCodex(store, chatModule, fetchImpl) {
+  let module;
+  const sandbox = {
+    console,
+    Promise,
+    Date,
+    URL,
+    TextEncoder,
+    TextDecoder,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    fetch: fetchImpl,
+    CodexReceiptContract: codexReceiptContract,
+    localforage: { getItem: async () => null, setItem: async () => {}, removeItem: async () => {} },
+    AppCore: {
+      BACKEND_URL: 'http://app.test',
+      register: (_name, value) => { module = value; },
+      getStore: () => store,
+      saveStore() {},
+      getModule: () => null,
+      $: () => null
+    },
+    ChatModule: chatModule,
+    UIModule: { toast() {} }
+  };
+  vm.runInNewContext(codexSource, sandbox, { filename: 'public/js/codex.js' });
+  return module;
+}
+
 test('Codex context uses the explicit WarmBuddy project, current rules, L1/L2 history, and one current message', () => {
   const store = makeStore();
   const chat = store.projects[1].chats[0];
@@ -88,6 +155,36 @@ test('Codex context uses the explicit WarmBuddy project, current rules, L1/L2 hi
   assert.match(result.prompt, /附件处理/);
   assert.match(result.prompt, /WARM BUDDY APPLICATION CONTEXT/);
   assert.ok(chat);
+});
+
+test('Codex request receives the built-in reflection prompt through real context assembly', async () => {
+  const store = makeStore();
+  const chat = store.projects[1].chats[0];
+  chat.messages.push({ id: 'current-codex', role: 'user', text: '虚构 Codex 消息' });
+  const chatModule = loadChat(store);
+  const requests = [];
+  const sessionId = 'gs_' + 'a'.repeat(64);
+  const codex = loadCodex(store, chatModule, async (url, options = {}) => {
+    if (url.endsWith('/api/codex/config')) return { ok: true, status: 200, json: async () => ({ webMode: 'native' }) };
+    requests.push({ url, body: JSON.parse(options.body) });
+    return sseResponse([
+      `event: session\ndata: {"sessionId":"${sessionId}"}\n\n`,
+      'event: message\ndata: {"text":"虚构 Codex 回复"}\n\n',
+      'event: completion\ndata: {"status":"completed"}\n\n'
+    ]);
+  });
+
+  await codex.sendChatTurn({
+    projectId: 'codex-code-test', chatId: 'codex-chat', userMessageIds: ['current-codex'], userText: '虚构 Codex 消息'
+  });
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, 'http://app.test/api/codex/stream');
+  assertPromptContract(requests[0].body.prompt);
+  assert.match(requests[0].body.prompt, /完整 JSON/);
+  assert.match(requests[0].body.prompt, /ai_affect_label/);
+  assert.match(requests[0].body.prompt, /<!--REFLECT\{"ai_affect_label":"被触动"/);
+  assert.match(requests[0].body.prompt, /<!--MEMORY\{"summary":"我记住了她终于说出担心的这一刻"/);
 });
 
 test('Codex native web mode replaces the legacy search marker instruction without changing ordinary model context', () => {
